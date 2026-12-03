@@ -976,6 +976,9 @@ def record_dequeued(state: dict, unit: str) -> int:
     if entry is None:
         raise RunError(f"unit {unit!r} is not in the merge queue")
     record["merge_queue"] = None
+    # A READY or REMIND reported before the enqueue is forgotten, so the same head is reported READY again.
+    for key in ("ready_head", "ready_at", "remind_head"):
+        state["marks"].get(unit, {}).pop(key, None)
     return entry["pr"]
 
 

@@ -21,6 +21,7 @@ from runstate import (
     load,
     locked,
     record_closed,
+    record_dequeued,
     record_enqueued,
     record_merged,
     record_synced,
@@ -1219,10 +1220,6 @@ class PollTests(PrTestCase):
         self.assertEqual(self.wait(gh), f"READY a 7 {HEAD_A}")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 def iso(t):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
 
@@ -1245,6 +1242,7 @@ class MergeQueueWatchTest(unittest.TestCase):
             now=NOW,
         )
         self.clock = StopClock(limit=0)
+        self.t0 = self.clock.now()
         with locked(self.dir) as state:
             add_unit(state, "u1", prereqs=None, branch="feat/u1", worktree=None, specs=None)
 
@@ -1277,13 +1275,19 @@ class MergeQueueWatchTest(unittest.TestCase):
         self.enqueue()
         removed = ("failed_checks", iso(self.clock.now() + 5))
         self.assertEqual(self.wait(make_pr(removed=removed)), "DEQUEUED u1 7 aaaaaaa ci-failed")
-        self.assertGreaterEqual(self.clock.t - 1_000_000.0, 30)
+        self.assertGreaterEqual(self.clock.t - self.t0, 30)
 
     def test_older_removal_reason_not_used(self):
         self.clock.t += 1000
+        self.t0 = self.clock.t
         self.enqueue()
         removed = ("failed_checks", iso(self.clock.now() - 500))
         self.assertEqual(self.wait(make_pr(removed=removed)), "DEQUEUED u1 7 aaaaaaa unknown")
+
+    def test_removal_just_before_the_enqueue_keeps_its_reason(self):
+        self.enqueue()
+        removed = ("failed_checks", iso(self.clock.now() - 30))
+        self.assertEqual(self.wait(make_pr(removed=removed)), "DEQUEUED u1 7 aaaaaaa ci-failed")
 
     def test_dequeued_without_removal_event_is_unknown(self):
         self.enqueue()
@@ -1295,6 +1299,44 @@ class MergeQueueWatchTest(unittest.TestCase):
         self.enqueue()
         self.assert_quiet(make_pr(), make_pr(in_queue=True), sleeps=60, poll_seconds=30)
         self.assertEqual(load(self.dir)["units"]["u1"]["merge_queue"]["pr"], 7)
+
+    def test_reenqueue_restarts_the_confirm(self):
+        self.enqueue()
+        self.assert_quiet(make_pr(), sleeps=4)  # first out-of-queue poll seen, not yet confirmed
+        with locked(self.dir) as state:
+            record_dequeued(state, "u1")
+        self.clock.t += 20
+        self.enqueue()
+        self.assert_quiet(make_pr(), sleeps=4)  # 20 s since the re-enqueue's first poll: still unconfirmed
+        self.assertEqual(self.wait(make_pr()), "DEQUEUED u1 7 aaaaaaa unknown")
+
+    def test_replacement_pr_is_not_reported_under_the_old_number(self):
+        self.enqueue()
+        gh = FakeGh({"feat/u1": [PR8]}, {8: [make_pr()]})
+        with locked(self.dir) as state:
+            state["units"]["u1"]["prs"] = {"8": "OPEN"}
+        self.clock.allow(40)
+        with self.assertRaises(Timeout):
+            wait(self.dir, gh=gh, sleep=self.clock.sleep, now=self.clock.now)
+
+    def test_behind_reported_for_a_pr_not_into_base(self):
+        poll = make_pr(base="int/x", merge="BEHIND", checks=[check_run(status="IN_PROGRESS", conclusion=None)])
+        self.assertEqual(self.wait(poll), f"BEHIND u1 7 {HEAD_A}")
+
+    def test_record_dequeued_lets_the_same_head_be_ready_again(self):
+        self.assertEqual(self.wait(make_pr()), f"READY u1 7 {HEAD_A}")
+        self.enqueue()
+        with locked(self.dir) as state:
+            record_dequeued(state, "u1")
+        self.assertEqual(self.wait(make_pr()), f"READY u1 7 {HEAD_A}")
+
+    def test_dequeued_resets_ready_so_no_remind_for_the_old_head(self):
+        self.assertEqual(self.wait(make_pr()), f"READY u1 7 {HEAD_A}")
+        self.enqueue()
+        self.assertEqual(self.wait(make_pr()), "DEQUEUED u1 7 aaaaaaa unknown")
+        marks = load(self.dir)["marks"]["u1"]
+        self.assertNotIn("ready_head", marks)
+        self.assertEqual(self.wait(make_pr(), sleeps=400), f"READY u1 7 {HEAD_A}")
 
     def test_new_head_is_not_a_removal(self):
         self.enqueue()
@@ -1321,3 +1363,7 @@ class MergeQueueWatchTest(unittest.TestCase):
             go(self.dir, state, "u1", HEAD_A, self.clock.now())
             state["marks"]["u1"].pop("go_head", None)
         self.assertEqual(self.wait(make_pr(merge="BEHIND", checks=RUNNING)), f"BEHIND u1 7 {HEAD_A}")
+
+
+if __name__ == "__main__":
+    unittest.main()

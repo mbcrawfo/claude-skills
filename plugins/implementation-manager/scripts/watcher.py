@@ -248,7 +248,13 @@ def _dequeue_events(
     removal the manager made (a hold, stop or other `dequeue_due` reason) is not a drop. The reason is the latest
     removal event when it came after the enqueue, else `unknown`. Reporting clears the unit's merge-queue entry.
     """
-    if entry is None or summary.in_queue or summary.head != entry["head"] or dequeue_due(state, unit) is not None:
+    if (
+        entry is None
+        or summary.in_queue
+        or summary.head != entry["head"]
+        or marks["pr"] != entry["pr"]
+        or dequeue_due(state, unit) is not None
+    ):
         marks.pop("dequeue_seen", None)
         return
     key = f"{entry['pr']} {entry['head']} {entry['at']}"
@@ -262,7 +268,8 @@ def _dequeue_events(
 
     def clear() -> None:
         state["units"][unit]["merge_queue"] = None
-        marks.pop("dequeue_seen", None)
+        for key in ("dequeue_seen", "ready_head", "ready_at", "remind_head"):
+            marks.pop(key, None)
 
     events.append((DEQUEUED, f"DEQUEUED {unit} {entry['pr']} {summary.head[:7]} {reason}", clear))
 
@@ -275,7 +282,8 @@ def _unit_events(
     slot = state["slot"]
     serial = state["queue_mode"] == "serial"
     holder = slot is not None and slot["unit"] == unit
-    merge_queue_mode = state["queue_mode"] == "merge-queue"
+    # A PR into the run's base goes through GitHub's merge queue; an integration-branch unit PR does not.
+    mq = state["queue_mode"] == "merge-queue" and summary is not None and summary.base == state["base"]
     # BEHIND and STUCK are for the slot holder only, or for every open PR when pushes are parallel. BEHIND is never
     # reported in merge-queue mode: GitHub's merge queue brings the PR up to date itself.
     responsible = holder or pushes_parallel(state)
@@ -314,7 +322,7 @@ def _unit_events(
 
     head = summary.head
     ready_key = f"{pr} {head}"
-    reasons = summary.reasons(merge_queue=merge_queue_mode and summary.base == state["base"])
+    reasons = summary.reasons(merge_queue=mq)
     waiting = pending or entry is not None or any(item["unit"] == unit for item in state["queue"])
     if "go_head" in marks and marks["go_head"] != head:
         marks.pop("go_head")  # the push after the last go has landed
@@ -345,7 +353,7 @@ def _unit_events(
 
     _dequeue_events(state, unit, summary, marks, entry, now, timings, events)
 
-    if responsible and not merge_queue_mode and summary.merge == "BEHIND" and marks.get("behind_head") != head:
+    if responsible and not mq and summary.merge == "BEHIND" and marks.get("behind_head") != head:
         events.append((BEHIND, f"BEHIND {unit} {pr} {head}", _setter(marks, behind_head=head)))
 
     if summary.failed or summary.unresolved or summary.conflict:
