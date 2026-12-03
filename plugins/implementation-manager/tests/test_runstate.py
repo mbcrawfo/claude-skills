@@ -19,6 +19,7 @@ from runstate import (
     RunError,
     add_unit,
     all_stopped,
+    dequeue_due,
     empty_items,
     enqueue,
     final_due,
@@ -36,9 +37,12 @@ from runstate import (
     open_gate,
     openable,
     pr_base,
+    pushes_parallel,
     queue_head,
     queue_order,
     record_closed,
+    record_dequeued,
+    record_enqueued,
     record_merged,
     record_synced,
     redo,
@@ -106,6 +110,7 @@ class InitTests(RunStateTestCase):
                 "compact_asked": None,
                 "check": None,
                 "manager": None,
+                "merge_queue": None,
             },
         )
 
@@ -359,6 +364,7 @@ class UnitTests(RunStateTestCase):
                 "prs": {},
                 "generation": 1,
                 "spec": None,
+                "merge_queue": None,
             },
         )
         self.assertEqual(state["units"]["b"]["order"], 1)
@@ -2124,6 +2130,217 @@ class IntegrationMergeTests(IntegrationTestCase):
         self.assertIsNone(integration_block(state, "a"))
         self.assertIsNone(integration_block(state, "b"))
         self.assertTrue(reportable(state, "a"))
+
+
+class MergeQueueStateTest(RunStateTestCase):
+    def mq(self, merge_queue="squash", **kwargs):
+        return init_run(
+            self.dir,
+            repo="o/r",
+            base="main",
+            method=None,
+            wip=None,
+            queue_mode="merge-queue",
+            now=NOW,
+            merge_queue=merge_queue,
+            **kwargs,
+        )
+
+    def ready(self, state, name="u1", **kwargs):
+        add(state, name, **kwargs)
+        self.open_unit(state, name)
+
+    def test_merge_queue_mode_takes_the_queue_method(self):
+        state = self.mq()
+        self.assertEqual(state["method"], "squash")
+        self.assertEqual(state["merge_queue"], {"method": "squash"})
+
+    def test_given_method_is_ignored_in_merge_queue_mode(self):
+        state = init_run(
+            self.dir, repo="o/r", base="main", method="merge", wip=None, queue_mode="merge-queue", now=NOW,
+            merge_queue="rebase",
+        )  # fmt: skip
+        self.assertEqual(state["method"], "rebase")
+
+    def test_unknown_queue_method_stored_as_none(self):
+        state = self.mq("unknown")
+        self.assertIsNone(state["method"])
+        self.assertEqual(state["merge_queue"], {"method": None})
+
+    def test_no_queue_is_stored_as_none(self):
+        self.assertIsNone(self.init()["merge_queue"])
+
+    def test_merge_queue_mode_needs_a_queue(self):
+        with self.assertRaisesRegex(RunError, "has no merge queue"):
+            init_run(
+                self.dir, repo="o/r", base="main", method="squash", wip=None, queue_mode="merge-queue", now=NOW,
+                merge_queue="none",
+            )  # fmt: skip
+
+    def test_serial_refused_on_a_queued_base(self):
+        with self.assertRaisesRegex(RunError, "requires the merge queue"):
+            init_run(
+                self.dir, repo="o/r", base="main", method="merge", wip=None, queue_mode="serial", now=NOW,
+                merge_queue="merge",
+            )  # fmt: skip
+
+    def test_parallel_refused_on_a_queued_base(self):
+        with self.assertRaisesRegex(RunError, "requires the merge queue"):
+            init_run(
+                self.dir, repo="o/r", base="main", method="merge", wip=None, queue_mode="parallel", now=NOW,
+                merge_queue="unknown",
+            )  # fmt: skip
+
+    def test_method_is_required_without_a_queue(self):
+        with self.assertRaisesRegex(RunError, "--method is required: main has no merge queue"):
+            init_run(self.dir, repo="o/r", base="main", method=None, wip=None, queue_mode="serial", now=NOW)
+
+    def test_integration_refuses_a_rebase_queue(self):
+        with self.assertRaisesRegex(RunError, "the merge queue rebases: .*rebase"):
+            self.mq("rebase", integration=INTEGRATION)
+
+    def test_integration_refuses_an_unknown_queue_method(self):
+        with self.assertRaisesRegex(RunError, "merge method is unknown"):
+            self.mq("unknown", integration=INTEGRATION)
+
+    def test_integration_with_a_squash_queue(self):
+        self.assertEqual(self.mq("squash", integration=INTEGRATION)["method"], "squash")
+
+    def test_old_run_loads_without_merge_queue(self):
+        self.init()
+        raw = json.loads((self.dir / "run.json").read_text())
+        del raw["merge_queue"]
+        raw["units"]["a"] = {"order": 0, "prereqs": [], "worktree": None, "specs": False}
+        (self.dir / "run.json").write_text(json.dumps(raw))
+        state = load(self.dir)
+        self.assertIsNone(state["merge_queue"])
+        self.assertIsNone(state["units"]["a"]["merge_queue"])
+
+    def test_set_queue_merge_queue_without_queue_refused(self):
+        state = self.init()
+        with self.assertRaisesRegex(RunError, "has no merge queue"):
+            set_option(state, "queue", "merge-queue", "none")
+        self.assertEqual(state["queue_mode"], "serial")
+
+    def test_set_queue_refuses_serial_on_a_queued_base(self):
+        state = self.mq()
+        with self.assertRaisesRegex(RunError, "requires the merge queue"):
+            set_option(state, "queue", "serial", "squash")
+
+    def test_set_queue_updates_the_stored_merge_queue(self):
+        state = self.init()
+        set_option(state, "queue", "merge-queue", "squash")
+        self.assertEqual(state["merge_queue"], {"method": "squash"})
+        self.assertEqual(state["method"], "squash")
+        self.assertEqual(state["queue_mode"], "merge-queue")
+
+    def test_set_queue_refuses_integration_with_a_rebase_queue(self):
+        state = self.init()
+        state["integration"] = dict(INTEGRATION, final_gate=False)
+        with self.assertRaisesRegex(RunError, "rebase"):
+            set_option(state, "queue", "merge-queue", "rebase")
+
+    def test_pushes_parallel(self):
+        state = self.mq()
+        self.assertTrue(pushes_parallel(state))
+        state["queue_mode"] = "parallel"
+        self.assertTrue(pushes_parallel(state))
+        state["queue_mode"] = "serial"
+        self.assertFalse(pushes_parallel(state))
+
+    def test_merge_queue_mode_never_takes_the_slot(self):
+        state = self.mq()
+        self.ready(state)
+        go(self.dir, state, "u1", SHA1, NOW)
+        self.assertIsNone(state["slot"])
+        with self.assertRaisesRegex(RunError, "not used in merge-queue mode"):
+            enqueue(self.dir, state, "u1", SHA2, NOW)
+
+    def test_record_enqueued_and_dequeued(self):
+        state = self.mq()
+        self.ready(state)
+        record_enqueued(state, "u1", 7, SHA1, NOW)
+        self.assertEqual(state["units"]["u1"]["merge_queue"], {"pr": 7, "head": SHA1, "at": NOW})
+        self.assertEqual(record_dequeued(state, "u1"), 7)
+        self.assertIsNone(state["units"]["u1"]["merge_queue"])
+
+    def test_record_enqueued_refused_outside_merge_queue_mode(self):
+        state = self.init()
+        self.ready(state)
+        with self.assertRaisesRegex(RunError, "merge-queue mode"):
+            record_enqueued(state, "u1", 7, SHA1, NOW)
+
+    def test_record_enqueued_refused_held_stopped_done(self):
+        state = self.mq()
+        for name in ("h", "s", "d"):
+            self.ready(state, name)
+        hold(self.dir, state, "h", "waiting", NOW)
+        stop_gate(self.dir, state, "s", "gave up")
+        record_merged(state, "d", 3, more=False)
+        for name, text in (("h", "held"), ("s", "stopped"), ("d", "done")):
+            with self.subTest(name), self.assertRaisesRegex(RunError, text):
+                record_enqueued(state, name, 7, SHA1, NOW)
+
+    def test_record_enqueued_refused_twice_and_for_a_bad_sha(self):
+        state = self.mq()
+        self.ready(state)
+        with self.assertRaisesRegex(RunError, "40-character"):
+            record_enqueued(state, "u1", 7, "abc", NOW)
+        record_enqueued(state, "u1", 7, SHA1, NOW)
+        with self.assertRaisesRegex(RunError, "already in the merge queue as PR #7"):
+            record_enqueued(state, "u1", 8, SHA1, NOW)
+
+    def test_record_dequeued_refused_when_not_enqueued(self):
+        state = self.mq()
+        self.ready(state)
+        with self.assertRaisesRegex(RunError, "not in the merge queue"):
+            record_dequeued(state, "u1")
+
+    def test_merged_and_closed_clear_the_entry(self):
+        state = self.mq()
+        self.ready(state, "a")
+        self.ready(state, "b")
+        record_enqueued(state, "a", 1, SHA1, NOW)
+        record_enqueued(state, "b", 2, SHA1, NOW)
+        record_merged(state, "a", 1, more=False)
+        record_closed(state, "b", 2)
+        self.assertIsNone(state["units"]["a"]["merge_queue"])
+        self.assertIsNone(state["units"]["b"]["merge_queue"])
+
+    def test_dequeue_due_reasons(self):
+        state = self.mq()
+        self.ready(state, "u2")
+        self.ready(state, "u1")
+        self.assertIsNone(dequeue_due(state, "u1"))
+        record_enqueued(state, "u1", 7, SHA1, NOW)
+        self.assertIsNone(dequeue_due(state, "u1"))
+        hold(self.dir, state, "u1", "needs a look", NOW)
+        self.assertEqual(dequeue_due(state, "u1"), "held: needs a look")
+        release(state, "u1")
+        stop_gate(self.dir, state, "u1", "gave up")
+        self.assertEqual(dequeue_due(state, "u1"), "stopped")
+
+    def test_dequeue_due_after_and_go(self):
+        state = self.mq()
+        self.ready(state, "u2")
+        self.ready(state, "u1")
+        record_enqueued(state, "u1", 7, SHA1, NOW)
+        add_unit(state, "u1", prereqs=None, branch=None, worktree=None, specs=None, after=["u2"])
+        self.assertEqual(dequeue_due(state, "u1"), "merges after u2")
+        record_merged(state, "u2", 2, more=False)
+        self.assertIsNone(dequeue_due(state, "u1"))
+        go(self.dir, state, "u1", SHA2, NOW)
+        self.assertEqual(dequeue_due(state, "u1"), "push approved")
+        self.assertIsNone(dequeue_due(state, "u2"))
+
+    def test_dequeue_due_final_pr_waits_on_late_unit(self):
+        state = self.mq(integration=INTEGRATION)
+        add_unit(state, "int", prereqs=None, branch=None, worktree=None, specs=None, integration=True)
+        self.open_unit(state, "int")
+        record_enqueued(state, "int", 9, SHA1, NOW)
+        self.assertIsNone(dequeue_due(state, "int"))
+        self.ready(state, "late")
+        self.assertEqual(dequeue_due(state, "int"), "waits on late")
 
 
 if __name__ == "__main__":
