@@ -217,10 +217,6 @@ class CheckOnceTests(unittest.TestCase):
         self.assertTrue(line.startswith("ERROR gh api graphql on PR 7:"), line)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class MergeQueueTests(unittest.TestCase):
     def method(self, **kwargs):
         return merge_queue_method("o/r", "main", FakeGh([], **kwargs))
@@ -239,6 +235,10 @@ class MergeQueueTests(unittest.TestCase):
         gh = FakeGh([], queues=[None])
         self.assertEqual(merge_queue_method("o/r", "main", gh), "none")
         self.assertFalse(any("/rules/" in call[1] for call in gh.calls if call[0] == "api"))
+
+    def test_rule_without_method_is_unknown(self):
+        rules = [[{"type": "merge_queue", "parameters": {}}]]
+        self.assertEqual(self.method(queues=[{"id": "Q", "configuration": None}], rules=rules), "unknown")
 
     def test_detection_gh_error_raises(self):
         with self.assertRaises(GhError):
@@ -302,7 +302,16 @@ class MergeQueueTests(unittest.TestCase):
         gh = FakeGh([], [make_pr()], mutations={"dequeue": [GhError("x")]})
         self.assertEqual(dequeue_pr("o/r", 7, gh), "removed")
 
+    def test_dequeue_pr_poll_error_reraises_original(self):
+        gh = FakeGh([], [GhError("poll failed")], mutations={"dequeue": [GhError("original")]})
+        with self.assertRaisesRegex(GhError, "original"):
+            dequeue_pr("o/r", 7, gh)
+
     def test_dequeue_pr_error_still_queued(self):
         gh = FakeGh([], [make_pr(in_queue=True)], mutations={"dequeue": [GhError("original")]})
         with self.assertRaisesRegex(GhError, "original"):
             dequeue_pr("o/r", 7, gh)
+
+
+if __name__ == "__main__":
+    unittest.main()

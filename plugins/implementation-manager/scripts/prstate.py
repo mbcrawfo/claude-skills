@@ -202,7 +202,9 @@ def merge_queue_method(repo: str, base: str, gh: Callable[[list[str]], str]) -> 
     try:
         for rule in json.loads(out):
             if rule.get("type") == "merge_queue":
-                return str(rule["parameters"]["merge_method"]).lower()
+                method = (rule.get("parameters") or {}).get("merge_method")
+                return str(method).lower() if method else "unknown"
+                return str((rule.get("parameters") or {}).get("merge_method")).lower()
     except (ValueError, KeyError, TypeError, AttributeError) as exc:
         raise GhError(f"unexpected output: {out.strip()[:200]}") from exc
     return "unknown"
@@ -239,7 +241,10 @@ def dequeue_pr(repo: str, pr: int, gh: Callable[[list[str]], str]) -> str:
     try:
         gh(["api", "graphql", "-f", f"query={DEQUEUE_MUTATION}", "-f", f"id={node_id}"])
     except GhError as exc:
-        s = poll_pr(repo, pr, gh)
+        try:
+            s = poll_pr(repo, pr, gh)
+        except GhError:
+            raise exc from None
         if s.state == "MERGED":
             return "merged"
         if s.state == "OPEN" and not s.in_queue:
@@ -261,7 +266,8 @@ def check_once(
     """Checks the branch's PR now and returns exactly one line:
 
     READY <pr> <head-sha>                    two identical clean polls `confirm_seconds` apart
-    NOT-READY <pr> head=<sha7><reasons>      open but not ready; a PR behind its base says `merge=BEHIND`
+    NOT-READY <pr> head=<sha7><reasons>      open but not ready; a PR behind its base says `merge=BEHIND`,
+                                             unless `merge_queue` is set, which makes BEHIND ready
     NOT-READY <pr> head=<sha7> blocked: targets <ref>, not <base>
                                              it would be READY, but `base` is given and the PR targets another branch
     NOT-READY - no open PR from <branch>
