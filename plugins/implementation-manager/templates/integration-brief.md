@@ -32,6 +32,7 @@ Integration branch.
   2. `review`: if `{{run}}/feature-intent.md` does not exist, write the run's intent to it once (the goal of `{{spec}}`: what the run delivers and what it deliberately leaves out). Run `/branch-review:review --full --base origin/{{run_base}} --intent-file {{run}}/feature-intent.md` to convergence. Fix findings on `{{integration}}`, and escalate as part 8 says. After each round of fixes, run the formatter and the repository's full validation before the next review round, so the push on `go` does not fail on them.
   3. Ask to push, even if nothing changed: the final PR opens on that `go`.
 - A late unit merge (the final PR is open and `{{integration}}` moved): Record. Nothing to push otherwise, since the commit is already on the remote. Start the watch loop again.
+- A message that the final PR left GitHub's merge queue (a failed check or a conflict on the merge group): find the cause (the failing `merge_group` run of the PR's checks), fix it on `{{integration}}` and review it as above, then ask to push again through your normal path ("On the final line" step 3 and "On go"); with nothing to fix, ask with the same sha. The manager's hold on you ends at that request.
 - Status token: as in part 9, plus `[watching]` while your watch loop runs with nothing else to do.
 
 {{parts_8_to_10}}

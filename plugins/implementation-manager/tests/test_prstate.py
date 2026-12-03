@@ -13,6 +13,7 @@ from prstate import (
     branch_head,
     check_once,
     dequeue_pr,
+    dequeue_pr_reason,
     enqueue_pr,
     merge_queue_method,
     poll_pr,
@@ -287,6 +288,38 @@ class MergeQueueTests(unittest.TestCase):
         gh = FakeGh([], mutations={"enqueue": [GhError("not mergeable")]})
         with self.assertRaisesRegex(GhError, "not mergeable"):
             enqueue_pr("o/r", 7, HEAD_A, gh)
+
+    def test_summarize_tolerates_fractional_seconds_and_offsets(self):
+        base = summarize(make_pr(removed=("failed_checks", "2026-12-03T10:00:00Z"))).removed_at
+        for text, want in (
+            ("2026-12-03T10:00:00.123Z", base),
+            ("2026-12-03T10:00:00+00:00", base),
+            ("2026-12-03T12:00:00+02:00", base),
+            ("2026-12-03T05:30:00-04:30", base),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(summarize(make_pr(removed=("failed_checks", text))).removed_at, want)
+
+    def test_summarize_unparseable_removal_time_is_none(self):
+        for text in ("yesterday", "2026-13-45T10:00:00Z", None):
+            with self.subTest(text=text):
+                s = summarize(make_pr(removed=("failed_checks", text)))
+                self.assertEqual((s.removed, s.removed_at), ("ci-failed", None))
+
+    def test_dequeue_pr_reason_when_already_out(self):
+        removed = ("failed_checks", "2026-12-03T10:00:00Z")
+        gh = FakeGh([], [make_pr(removed=removed)], mutations={"dequeue": [GhError("x")]})
+        outcome, reason, at = dequeue_pr_reason("o/r", 7, gh)
+        self.assertEqual((outcome, reason), ("removed", "ci-failed"))
+        self.assertEqual(at, summarize(make_pr(removed=removed)).removed_at)
+
+    def test_dequeue_pr_reason_none_when_the_mutation_removed_it(self):
+        gh = FakeGh([], mutations={"node_id": ["PR_abc"], "dequeue": ["ok"]})
+        self.assertEqual(dequeue_pr_reason("o/r", 7, gh), ("removed", None, None))
+
+    def test_dequeue_pr_reason_merged(self):
+        gh = FakeGh([], [make_pr(state="MERGED")], mutations={"dequeue": [GhError("x")]})
+        self.assertEqual(dequeue_pr_reason("o/r", 7, gh), ("merged", None, None))
 
     def test_dequeue_pr_removed(self):
         gh = FakeGh([], mutations={"node_id": ["PR_abc"], "dequeue": ["ok"]})

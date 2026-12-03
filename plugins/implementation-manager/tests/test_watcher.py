@@ -14,6 +14,7 @@ from prstate import GhError
 from runstate import (
     LOCK_FILE,
     add_unit,
+    dequeue_due,
     enqueue,
     go,
     hold,
@@ -1307,6 +1308,29 @@ class MergeQueueWatchTest(unittest.TestCase):
         self.enqueue()
         self.assert_quiet(make_pr(), make_pr(in_queue=True), sleeps=60, poll_seconds=30)
         self.assertEqual(load(self.dir)["units"]["u1"]["merge_queue"]["pr"], 7)
+
+    def test_poll_taken_before_the_enqueue_does_not_start_the_confirm(self):
+        self.clock.t += 100
+        self.enqueue()  # the entry is stamped after the poll below
+        with locked(self.dir) as state:
+            state["units"]["u1"]["merge_queue"]["at"] += 50
+        self.assert_quiet(make_pr(), sleeps=4)
+        self.assertNotIn("dequeue_seen", load(self.dir)["marks"]["u1"])
+
+    def test_go_then_the_pushed_head_leaves_the_entry_due_until_mq_remove(self):
+        self.enqueue()
+        self.assert_quiet(make_pr(in_queue=True), sleeps=5)
+        with locked(self.dir) as state:
+            go(self.dir, state, "u1", HEAD_B, self.clock.now())
+        # The child pushes before the manager's mq-remove: the watcher sees the new head and drops go_head.
+        self.assert_quiet(make_pr(head=HEAD_B), make_pr(head=HEAD_B), sleeps=400)
+        state = load(self.dir)
+        self.assertEqual(dequeue_due(state, "u1"), "head moved")
+        self.assertEqual(state["units"]["u1"]["merge_queue"]["head"], HEAD_A)
+        with locked(self.dir) as state:
+            record_dequeued(state, "u1")
+        self.assertEqual(dequeue_due(load(self.dir), "u1"), None)
+        self.assertEqual(self.wait(make_pr(head=HEAD_B), sleeps=400), f"READY u1 7 {HEAD_B}")
 
     def test_reenqueue_restarts_the_confirm(self):
         self.enqueue()

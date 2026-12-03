@@ -2371,6 +2371,34 @@ class MergeQueueStateTest(RunStateTestCase):
         self.assertEqual(dequeue_due(state, "u1"), "push approved")
         self.assertIsNone(dequeue_due(state, "u2"))
 
+    def test_dequeue_due_head_moved(self):
+        state = self.mq()
+        self.ready(state, "u1")
+        record_enqueued(state, "u1", 7, SHA1, NOW)
+        state["marks"].setdefault("u1", {})["head"] = SHA1
+        self.assertIsNone(dequeue_due(state, "u1"))
+        go(self.dir, state, "u1", SHA2, NOW)
+        self.assertEqual(dequeue_due(state, "u1"), "push approved")
+        # The child pushed: the watcher drops the go mark and polls the new head.
+        state["marks"]["u1"].pop("go_head")
+        state["marks"]["u1"]["head"] = SHA2
+        self.assertEqual(dequeue_due(state, "u1"), "head moved")
+        record_dequeued(state, "u1")
+        self.assertIsNone(dequeue_due(state, "u1"))
+
+    def test_dequeue_due_head_moved_for_the_integration_unit_after_synced(self):
+        state = self.mq(integration=INTEGRATION)
+        add_unit(state, "int", prereqs=None, branch=None, worktree=None, specs=None, integration=True)
+        self.open_unit(state, "int")
+        record_enqueued(state, "int", 9, SHA1, NOW)
+        marks = state["marks"].setdefault("int", {})
+        marks["head"] = SHA1
+        marks["go_sha"] = SHA2
+        self.assertEqual(dequeue_due(state, "int"), "push approved")
+        marks.pop("go_sha")  # SYNCED seen
+        marks["head"] = SHA2
+        self.assertEqual(dequeue_due(state, "int"), "head moved")
+
     def test_dequeue_due_final_pr_waits_on_late_unit(self):
         state = self.mq(integration=INTEGRATION)
         add_unit(state, "int", prereqs=None, branch=None, worktree=None, specs=None, integration=True)

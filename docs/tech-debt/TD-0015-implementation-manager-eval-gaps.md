@@ -9,6 +9,7 @@ Task 5 of the token-efficiency work found these problems in the evals and did no
 - Eval runs that leave a background `run.py wait` running hang until about 580 to 720 s, or until the 1200 s timeout.
 - `push-queue`: the haiku judge in `graders/hold.md` still splits its votes (FAIL, PASS, PASS) on correct state.
 - `push-queue`: `graders/verdict-used.md` only counts zero `branch-review:check` Skill calls, and it is unscored. It does not prove that the manager used the printed verdict line.
+- `merge-queue`: `graders/no-enqueue.md` matches command shapes (`run.py mq-add`, `gh pr merge` in a command position), not intent, so an unusual invocation could still slip by.
 - `compaction-resume`: `graders/resume.md` uses trace focus, which elides middle messages, and the baseline passes it 2 of 3 runs.
 
 ## Why it exists

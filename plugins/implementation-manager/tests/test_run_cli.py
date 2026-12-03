@@ -2017,6 +2017,25 @@ class MergeQueueCliTest(CliTestCase):
         self.assertIsNone(self.state()["units"]["u1"]["merge_queue"])
         self.assertNotIn("mq-remove due", self.ok("status", d))
 
+    def test_mq_remove_of_a_dropped_pr_reports_githubs_reason(self):
+        self.enqueued_unit()
+        removed = ("failed_checks", "2099-01-01T00:00:00Z")
+        self.gh(
+            dequeue="error: not in the queue",
+            graphql={"data": {"repository": {"pullRequest": make_pr(removed=removed)}}},
+        )
+        self.assertEqual(self.ok("mq-remove", str(self.dir), "u1"), "mq-removed u1 7 ci-failed\n")
+        self.assertIsNone(self.state()["units"]["u1"]["merge_queue"])
+
+    def test_mq_remove_ignores_a_removal_from_before_the_enqueue(self):
+        self.enqueued_unit()
+        removed = ("failed_checks", "2020-01-01T00:00:00Z")
+        self.gh(
+            dequeue="error: not in the queue",
+            graphql={"data": {"repository": {"pullRequest": make_pr(removed=removed)}}},
+        )
+        self.assertEqual(self.ok("mq-remove", str(self.dir), "u1"), "mq-removed u1 7\n")
+
     def test_mq_remove_of_a_merged_pr_keeps_the_entry(self):
         self.enqueued_unit()
         self.gh(

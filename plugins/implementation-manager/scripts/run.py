@@ -68,7 +68,9 @@ The run folder is always the first argument after the subcommand:
                                     targets another branch than <base>, or when GitHub refuses (its message is
                                     printed); print mq-added <unit> <pr>
   mq-remove <dir> <unit>            take the unit's PR out of GitHub's merge queue; print mq-removed <unit> <pr>, or
-                                    merged <unit> <pr> when it had merged already (the entry stays; MERGED follows)
+                                    merged <unit> <pr> when it had merged already (the entry stays; MERGED follows).
+                                    When GitHub had dropped the PR already, for a reason that came after the enqueue
+                                    (not merged), the line ends with that reason: mq-removed <unit> <pr> <reason>
                                     Any command that makes a unit's PR in the merge queue unfit to merge (a hold, a
                                     stop, a new --after, a go, or the final PR gaining a unit to wait on) prints
                                     mq-remove <unit> <pr> after its own output; status lists it as mq-remove due
@@ -135,7 +137,7 @@ import time
 import brief
 import context
 import items
-from prstate import GhError, check_once, dequeue_pr, enqueue_pr, merge_queue_method, run_gh
+from prstate import GhError, check_once, dequeue_pr, dequeue_pr_reason, enqueue_pr, merge_queue_method, run_gh
 import prune
 import runstate
 from runstate import PUSHES, RunError, load, locked
@@ -763,12 +765,16 @@ def _mq_remove(args: argparse.Namespace) -> str:
     entry = _mq_entry(state, args.unit)
     if entry is None:
         raise RunError(f"unit {args.unit!r} is not in the merge queue")
-    if dequeue_pr(state["repo"], entry["pr"], run_gh) == "merged":
+    outcome, reason, reason_at = dequeue_pr_reason(state["repo"], entry["pr"], run_gh)
+    if outcome == "merged":
         return f"merged {args.unit} {entry['pr']}"  # the entry stays: the watcher reports MERGED
+    # GitHub had already dropped the PR: its removal reason, if it came after the enqueue, is told to the owner.
+    late = reason_at is not None and reason_at >= entry["at"] - watcher.SKEW_SECONDS
+    suffix = f" {reason}" if reason and late else ""
     with locked(args.dir) as state:
         if _mq_entry(state, args.unit) is not None:  # else another command recorded it already
             runstate.record_dequeued(state, args.unit)
-    return f"mq-removed {args.unit} {entry['pr']}"
+    return f"mq-removed {args.unit} {entry['pr']}{suffix}"
 
 
 def _due(run_dir: Path, state: dict) -> set[str]:

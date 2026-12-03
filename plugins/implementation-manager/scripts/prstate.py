@@ -134,7 +134,7 @@ def summarize(pr: dict) -> Summary:
     events = (pr.get("timelineItems") or {}).get("nodes") or []
     if events and events[-1].get("reason") != "merged":
         removed = REMOVAL_REASONS.get(events[-1]["reason"], "unknown")
-        removed_at = float(calendar.timegm(time.strptime(events[-1]["createdAt"], "%Y-%m-%dT%H:%M:%SZ")))
+        removed_at = _parse_time(events[-1].get("createdAt"))
     return Summary(
         state=pr["state"],
         draft=bool(pr["isDraft"]),
@@ -150,6 +150,26 @@ def summarize(pr: dict) -> Summary:
         removed=removed,
         removed_at=removed_at,
     )
+
+
+def _parse_time(text: object) -> float | None:
+    """GitHub's ISO-8601 timestamp as epoch seconds; fractional seconds are dropped and an offset is applied.
+
+    None for anything unparseable, so a bad value costs the removal time, not the poll.
+    """
+    if not isinstance(text, str):
+        return None
+    match = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d+)?(?:Z|([+-])(\d\d):?(\d\d))?", text)
+    if match is None:
+        return None
+    try:
+        seconds = float(calendar.timegm(time.strptime(match.group(1), "%Y-%m-%dT%H:%M:%S")))
+    except ValueError:
+        return None
+    if match.group(2):
+        offset = int(match.group(3)) * 3600 + int(match.group(4)) * 60
+        seconds -= offset if match.group(2) == "+" else -offset
+    return seconds
 
 
 def find_open_pr(repo: str, branch: str, gh: Callable[[list[str]], str]) -> int | None:
@@ -233,8 +253,19 @@ def enqueue_pr(repo: str, pr: int, head: str, gh: Callable[[list[str]], str]) ->
 def dequeue_pr(repo: str, pr: int, gh: Callable[[list[str]], str]) -> str:
     """Takes the PR out of GitHub's merge queue: "removed", or "merged" when it had already merged.
 
-    GitHub's error text for a PR that is not queued is undocumented, so on a mutation error this polls the PR:
-    MERGED gives "merged"; OPEN and not in the queue gives "removed"; otherwise the original GhError is raised.
+    See `dequeue_pr_reason`, which also says why GitHub had dropped it.
+    """
+    return dequeue_pr_reason(repo, pr, gh)[0]
+
+
+def dequeue_pr_reason(repo: str, pr: int, gh: Callable[[list[str]], str]) -> tuple[str, str | None, float | None]:
+    """Takes the PR out of GitHub's merge queue; returns (outcome, reason, reason_at).
+
+    The outcome is "removed", or "merged" when it had already merged. GitHub's error text for a PR that is not
+    queued is undocumented, so on a mutation error this polls the PR: MERGED gives "merged"; OPEN and not in the
+    queue gives "removed"; otherwise the original GhError is raised. In that last case the reason is GitHub's
+    latest removal reason (as in `REMOVAL_REASONS`, or "unknown") and its time in epoch seconds, when there is one;
+    both are None when the mutation itself removed the PR.
     """
     node_id = pr_node_id(repo, pr, gh)
     try:
@@ -245,11 +276,11 @@ def dequeue_pr(repo: str, pr: int, gh: Callable[[list[str]], str]) -> str:
         except GhError:
             raise exc from None
         if s.state == "MERGED":
-            return "merged"
+            return "merged", None, None
         if s.state == "OPEN" and not s.in_queue:
-            return "removed"
+            return "removed", s.removed, s.removed_at
         raise exc
-    return "removed"
+    return "removed", None, None
 
 
 def check_once(

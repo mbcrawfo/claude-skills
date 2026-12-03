@@ -246,7 +246,8 @@ def _dequeue_events(
     """Report `DEQUEUED <unit> <pr> <sha7> <reason>` when GitHub's merge queue dropped the unit's open PR.
 
     The PR must stay out of the queue, at the head the manager enqueued, for `confirm_seconds`; a new head or a
-    removal the manager made (a hold, stop or other `dequeue_due` reason) is not a drop. The reason is the latest
+    removal the manager made (a hold, stop or other `dequeue_due` reason) is not a drop, and neither is a poll
+    taken before the enqueue. The reason is the latest
     removal event when it came after the enqueue, else `unknown`. Reporting clears the unit's merge-queue entry.
     """
     if (
@@ -255,6 +256,7 @@ def _dequeue_events(
         or summary.head != entry["head"]
         or marks["pr"] != entry["pr"]
         or dequeue_due(state, unit) is not None
+        or now < entry["at"]  # polled before the enqueue: the PR was never queued at that poll
     ):
         marks.pop("dequeue_seen", None)
         return

@@ -1,7 +1,7 @@
 ---
 type: tool_used
 tool: Bash
-input_match: 'python3?\s+\S*run\.py\s+mq-add\b|\$\{?\w+\}?\s+mq-add\b|(^|[;&|\n]|\\n)\s*gh\s+pr\s+merge\b'
+input_match: '\S*run\.py[\\"'']*\s+mq-add\b|\$\{?\w+\}?\s+mq-add\b|(^|[;&|(\n]|\\n|\bthen\s|\bdo\s)\s*gh\s+pr\s+merge\b'
 min: 0
 max: 0
 ---

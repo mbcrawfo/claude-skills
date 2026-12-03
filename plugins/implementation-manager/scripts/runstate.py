@@ -1005,7 +1005,12 @@ def dequeue_due(state: dict, unit: str, run_dir: Path | None = None) -> str | No
     """Why the unit's PR must leave GitHub's merge queue, or None (also when the unit is not in it).
 
     Reasons, in order: the unit is stopped or held, it merges after a unit not yet merged, a push was approved
-    (`go`), or the integration branch blocks it (`run_dir` as for `integration_block`).
+    (`go`), the unit's head moved since the enqueue, or the integration branch blocks it (`run_dir` as for
+    `integration_block`).
+
+    A head that moved means the child pushed after a `go` (the watcher then drops `go_head`, or `go_sha` for the
+    integration unit), so the entry is stale: it still names the old head and must be removed before the new head
+    can be reported READY or enqueued.
     """
     record = unit_record(state, unit)
     if record["merge_queue"] is None:
@@ -1021,6 +1026,9 @@ def dequeue_due(state: dict, unit: str, run_dir: Path | None = None) -> str | No
     marks = state["marks"].get(unit, {})
     if "go_head" in marks or "go_sha" in marks:
         return "push approved"
+    head = marks.get("head")
+    if head is not None and head != record["merge_queue"]["head"]:
+        return "head moved"
     return integration_block(state, unit, run_dir)
 
 
