@@ -143,13 +143,13 @@ git commit -m "implementation-manager: merge-queue mode in the run state"
 
 **Files:**
 - Modify: `plugins/implementation-manager/scripts/prstate.py`
-- Modify: `plugins/implementation-manager/tests/fakes.py` (`make_pr` gains `in_queue=False` and `removed=None`, a `(reason, before_oid)` pair for the last removal event; `FakeGh` answers by query: a `mergeQueue` query from `queues=`, the rules endpoint from `rules=`, the node-id query and the two mutations from `mutations=`, each a scripted queue like `polls`)
+- Modify: `plugins/implementation-manager/tests/fakes.py` (`make_pr` gains `in_queue=False` and `removed=None`, a `(reason, created_at)` pair for the last removal event, `created_at` an ISO-8601 string like GitHub's `createdAt`; `FakeGh` answers by query: a `mergeQueue` query from `queues=`, the rules endpoint from `rules=`, the node-id query and the two mutations from `mutations=`, each a scripted queue like `polls`)
 - Test: `plugins/implementation-manager/tests/test_prstate.py`
 
 **Interfaces:**
 - Produces:
   - `merge_queue_method(repo: str, base: str, gh) -> str`: `"none"`, `"unknown"` or `"merge" | "squash" | "rebase"`; raises `GhError`.
-  - `Summary` new fields: `in_queue: bool`, `removed: str | None` (the reason token of the latest removal whose `beforeCommit` is the current head, or None).
+  - `Summary` new fields: `in_queue: bool`, `removed: str | None` (the reason token of the latest removal, or None for none or `merged`), `removed_at: float | None` (its `createdAt` as epoch seconds).
   - `Summary.reasons(merge_queue: bool = False) -> str`
   - `REMOVAL_REASONS = {"failed_checks": "ci-failed", "checks_timed_out": "ci-timeout", "merge_conflict": "conflict", "manual": "manual"}`; `merged` is not a removal (None); any other reason is `unknown`.
   - `check_once(..., merge_queue: bool = False)` passes it to `reasons`.
@@ -172,10 +172,10 @@ def test_behind_ready_in_merge_queue_mode(self):
     self.assertEqual(s.reasons(merge_queue=True), "")
 def test_blocked_never_ready(self):             # merge="BLOCKED" is a reason in both modes
 def test_removal_reason_token(self):
-    self.assertEqual(summarize(make_pr(removed=("failed_checks", HEAD_A))).removed, "ci-failed")
-    self.assertEqual(summarize(make_pr(removed=("roll_back", HEAD_A))).removed, "unknown")
-    self.assertIsNone(summarize(make_pr(removed=("merged", HEAD_A))).removed)
-    self.assertIsNone(summarize(make_pr(removed=("failed_checks", HEAD_B))).removed)   # an older head's removal
+    s = summarize(make_pr(removed=("failed_checks", "2026-12-03T10:00:00Z")))
+    self.assertEqual((s.removed, s.removed_at), ("ci-failed", 1796292000.0))
+    self.assertEqual(summarize(make_pr(removed=("roll_back", "2026-12-03T10:00:00Z"))).removed, "unknown")
+    self.assertIsNone(summarize(make_pr(removed=("merged", "2026-12-03T10:00:00Z"))).removed)
 def test_enqueue_pr_sends_expected_head(self):  # the mutation call carries pullRequestId from the node query and expectedHeadOid=head
 def test_dequeue_pr_removed(self):              # mutation ok -> "removed"
 def test_dequeue_pr_error_then_merged(self):    # mutation raises GhError; poll shows MERGED -> "merged"
@@ -226,7 +226,8 @@ def test_behind_never_reported(self):                         # merge="BEHIND" f
 def test_ready_when_behind(self):                             # merge="BEHIND", green -> "READY u1 7 <head>"
 def test_no_ready_while_enqueued(self):                       # record_enqueued; PR in_queue=True, green -> Timeout, no READY/REMIND
 def test_dequeued_after_confirm(self):
-    # enqueued at HEAD_A; polls: in_queue=False, removed=("failed_checks", HEAD_A), twice 30 s apart -> "DEQUEUED u1 7 aaaaaaa ci-failed"
+    # enqueued at HEAD_A; polls: in_queue=False, removed=("failed_checks", <ISO time after the enqueue>), twice 30 s apart -> "DEQUEUED u1 7 aaaaaaa ci-failed"
+def test_older_removal_reason_not_used(self):   # removal createdAt before the enqueue -> "DEQUEUED u1 7 aaaaaaa unknown"
 def test_dequeued_without_removal_event_is_unknown(self):   # out of queue, removed None -> "DEQUEUED u1 7 aaaaaaa unknown"
     # and run.json u1 merge_queue is None afterwards
 def test_one_poll_out_of_queue_is_not_dequeued(self):        # first poll out, second in_queue=True -> no DEQUEUED
@@ -246,7 +247,7 @@ Expected: FAIL.
 
 - In `_unit_events`: `mq = state["queue_mode"] == "merge-queue" and summary.base == state["base"]`; use `summary.reasons(merge_queue=mq)`; `serial` stays as is, `responsible = holder or pushes_parallel(state)`; skip the `BEHIND` event when `state["queue_mode"] == "merge-queue"`.
 - `waiting` also counts a unit with a `merge_queue` entry, so no `READY` or `REMIND` and the candidate is dropped.
-- `DEQUEUED`: entry present, summary `OPEN`, `not summary.in_queue`, `summary.head == entry["head"]`, `dequeue_due(state, unit) is None`; the reason is `summary.removed or "unknown"`. Keep a mark `dequeue_seen` `{"key": f"{pr} {head} {entry['at']}", "at": now}`; report once `now - at >= timings.confirm_seconds`; the event's mark callback clears the unit's `merge_queue` entry and the `dequeue_seen` mark. Drop `dequeue_seen` whenever the PR is back in the queue or the condition fails.
+- `DEQUEUED`: entry present, summary `OPEN`, `not summary.in_queue`, `summary.head == entry["head"]`, `dequeue_due(state, unit) is None`; the reason is `summary.removed` when `summary.removed_at` is at or after `entry["at"] - 60` (clock skew), else `"unknown"`. Keep a mark `dequeue_seen` `{"key": f"{pr} {head} {entry['at']}", "at": now}`; report once `now - at >= timings.confirm_seconds`; the event's mark callback clears the unit's `merge_queue` entry and the `dequeue_seen` mark. Drop `dequeue_seen` whenever the PR is back in the queue or the condition fails.
 - `_next_poll_at` also wakes for a pending `dequeue_seen` confirm.
 - Docstring of `pr_event` and the module's event list name `DEQUEUED`.
 
@@ -269,7 +270,8 @@ git commit -m "implementation-manager: watcher reports DEQUEUED and drops BEHIND
 **Files:**
 - Modify: `plugins/implementation-manager/scripts/run.py`
 - Modify: `plugins/implementation-manager/scripts/verdict.py` only if `event_target` needs to ignore `DEQUEUED` explicitly
-- Test: `plugins/implementation-manager/tests/test_run_cli.py` (new class `MergeQueueCliTest`; `CliTestCase.init` adds `--assume-merge-queue none` by default)
+- Modify: `plugins/implementation-manager/evals/*/scaffold.sh` (add `--assume-merge-queue none` to each `init`, which would otherwise call `gh`)
+- Test: `plugins/implementation-manager/tests/test_run_cli.py` (new class `MergeQueueCliTest`; `CliTestCase.init` adds `--assume-merge-queue none` by default, and so does every other `init` or `set … queue` call in the existing tests, so no test reaches the real `gh`)
 
 **Interfaces:**
 - Consumes: Tasks 1–3.
@@ -317,7 +319,7 @@ Expected: all PASS.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add plugins/implementation-manager/scripts/run.py plugins/implementation-manager/tests/test_run_cli.py
+git add plugins/implementation-manager/scripts/run.py plugins/implementation-manager/tests/test_run_cli.py plugins/implementation-manager/evals
 git commit -m "implementation-manager: run.py detects the merge queue, adds and removes PRs"
 ```
 
@@ -329,7 +331,6 @@ git commit -m "implementation-manager: run.py detects the merge queue, adds and 
 - Modify: `plugins/implementation-manager/skills/implementation-manager/SKILL.md`
 - Modify: `…/references/setup.md`, `merge-bar.md`, `events.md`, `commands.md`, `integration.md` (final PR only), `finishing.md` if it names `--method`
 - Modify: `plugins/implementation-manager/ARCHITECTURE.md`, `README.md`
-- Modify: `plugins/implementation-manager/evals/*/scaffold.sh` (add `--assume-merge-queue none` to each `init`)
 - Create: `docs/tech-debt/TD-0018-implementation-manager-pre-merge-queue-runs.md`; add its row to `docs/tech-debt/README.md`
 - Modify: `plugins/implementation-manager/.claude-plugin/plugin.json` (`0.11.0`)
 - Test: `plugins/implementation-manager/tests/test_skill_text.py`
@@ -412,7 +413,7 @@ From read-only research on 2026-12-03 (GraphQL reference and live introspection,
 
 - **Detection:** `repository(owner,name){ mergeQueue(branch: $base) { id configuration { mergeMethod } } }`. `mergeQueue` is null when the branch has no queue; it works for rulesets and classic protection. `configuration` came back null on every repo without admin rights. `mergeMethod` is `MERGE | SQUASH | REBASE`.
 - **Method fallback:** `gh api repos/<repo>/rules/branches/<base>` lists ruleset rules only; a queue rule is `{"type": "merge_queue", "parameters": {"merge_method": "MERGE|SQUASH|REBASE", …}}`. Classic protection exposes no method.
-- **PR fields:** `isInMergeQueue: Boolean!`; `mergeQueueEntry { state position }` (state `QUEUED | AWAITING_CHECKS | MERGEABLE | UNMERGEABLE | LOCKED`). Removal: `timelineItems(last: 1, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT]) { nodes { ... on RemovedFromMergeQueueEvent { reason createdAt beforeCommit { oid } } } }`. Seen `reason` strings: `merged`, `failed_checks`, `checks_timed_out`, `merge_conflict`, `manual`. A successful merge also writes a removal event, with `merged`.
+- **PR fields:** `isInMergeQueue: Boolean!`; `mergeQueueEntry { state position }` (state `QUEUED | AWAITING_CHECKS | MERGEABLE | UNMERGEABLE | LOCKED`). Removal: `timelineItems(last: 1, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT]) { nodes { ... on RemovedFromMergeQueueEvent { reason createdAt } } }`. Seen `reason` strings: `merged`, `failed_checks`, `checks_timed_out`, `merge_conflict`, `manual`. A successful merge also writes a removal event, with `merged`.
 - **`mergeStateStatus`:** `CLEAN` for a PR ready to queue (ruleset and classic); `BLOCKED` or `DIRTY` when not; `CLEAN` or `UNKNOWN` while queued. Undocumented; observed.
 - **Mutations:** `enqueuePullRequest(input: {pullRequestId: ID!, expectedHeadOid: GitObjectID})` queues only when it can at once and never turns on auto-merge. `dequeuePullRequest(input: {id: ID!})`, where `id` is the PR's node id. Error texts for a PR not queued or already merged: unconfirmed.
 - **`gh pr merge`** on a queue branch calls `enablePullRequestAutoMerge` (auto-merge if the PR cannot queue at once), honours `--match-head-commit`, ignores method flags with a warning, and has no way to dequeue. Not used by the manager in merge-queue mode.
