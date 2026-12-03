@@ -7,7 +7,17 @@ import unittest
 
 from fakes import HEAD_A, HEAD_B, NO_PR, PR7, FakeClock, FakeGh, check_run, make_pr, status_context
 import helpers  # noqa: F401  (puts the scripts dir on sys.path)
-from prstate import QUERY, GhError, branch_head, check_once, poll_pr, summarize
+from prstate import (
+    QUERY,
+    GhError,
+    branch_head,
+    check_once,
+    dequeue_pr,
+    enqueue_pr,
+    merge_queue_method,
+    poll_pr,
+    summarize,
+)
 
 
 class ReasonTests(unittest.TestCase):
@@ -209,3 +219,90 @@ class CheckOnceTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MergeQueueTests(unittest.TestCase):
+    def method(self, **kwargs):
+        return merge_queue_method("o/r", "main", FakeGh([], **kwargs))
+
+    def test_detects_queue_method(self):
+        self.assertEqual(self.method(queues=[{"id": "Q", "configuration": {"mergeMethod": "SQUASH"}}]), "squash")
+
+    def test_method_from_rules_when_config_hidden(self):
+        rules = [[{"type": "other"}, {"type": "merge_queue", "parameters": {"merge_method": "REBASE"}}]]
+        self.assertEqual(self.method(queues=[{"id": "Q", "configuration": None}], rules=rules), "rebase")
+
+    def test_method_unknown_without_either(self):
+        self.assertEqual(self.method(queues=[{"id": "Q", "configuration": None}], rules=[[]]), "unknown")
+
+    def test_no_queue_is_none(self):
+        gh = FakeGh([], queues=[None])
+        self.assertEqual(merge_queue_method("o/r", "main", gh), "none")
+        self.assertFalse(any("/rules/" in call[1] for call in gh.calls if call[0] == "api"))
+
+    def test_detection_gh_error_raises(self):
+        with self.assertRaises(GhError):
+            self.method(queues=[GhError("boom")])
+
+    def test_summary_reads_queue_fields(self):
+        self.assertTrue(summarize(make_pr(in_queue=True)).in_queue)
+        self.assertFalse(summarize(make_pr()).in_queue)
+
+    def test_in_queue_is_a_reason(self):
+        s = summarize(make_pr(in_queue=True))
+        self.assertIn(" in-merge-queue", s.reasons())
+        self.assertIn(" in-merge-queue", s.reasons(merge_queue=True))
+
+    def test_behind_ready_in_merge_queue_mode(self):
+        s = summarize(make_pr(merge="BEHIND"))
+        self.assertIn("merge=BEHIND", s.reasons())
+        self.assertEqual(s.reasons(merge_queue=True), "")
+
+    def test_blocked_never_ready(self):
+        s = summarize(make_pr(merge="BLOCKED"))
+        self.assertIn("merge=BLOCKED", s.reasons())
+        self.assertIn("merge=BLOCKED", s.reasons(merge_queue=True))
+
+    def test_removal_reason_token(self):
+        s = summarize(make_pr(removed=("failed_checks", "2026-12-03T10:00:00Z")))
+        self.assertEqual((s.removed, s.removed_at), ("ci-failed", 1796292000.0))
+        self.assertEqual(summarize(make_pr(removed=("roll_back", "2026-12-03T10:00:00Z"))).removed, "unknown")
+        merged = summarize(make_pr(removed=("merged", "2026-12-03T10:00:00Z")))
+        self.assertEqual((merged.removed, merged.removed_at), (None, None))
+        self.assertEqual((summarize(make_pr()).removed, summarize(make_pr()).removed_at), (None, None))
+
+    def test_check_once_passes_merge_queue_to_reasons(self):
+        gh = FakeGh([PR7], [make_pr(merge="BEHIND")] * 2)
+        out = check_once("o/r", "b", gh=gh, sleep=FakeClock().sleep, merge_queue=True)
+        self.assertEqual(out, f"READY 7 {HEAD_A}")
+
+    def test_enqueue_pr_sends_expected_head(self):
+        gh = FakeGh([], mutations={"node_id": ["PR_abc"], "enqueue": ["ok"]})
+        enqueue_pr("o/r", 7, HEAD_A, gh)
+        (call,) = gh.mutation_calls("enqueuePullRequest")
+        self.assertIn("id=PR_abc", call)
+        self.assertIn(f"head={HEAD_A}", call)
+
+    def test_enqueue_pr_error_raises(self):
+        gh = FakeGh([], mutations={"enqueue": [GhError("not mergeable")]})
+        with self.assertRaisesRegex(GhError, "not mergeable"):
+            enqueue_pr("o/r", 7, HEAD_A, gh)
+
+    def test_dequeue_pr_removed(self):
+        gh = FakeGh([], mutations={"node_id": ["PR_abc"], "dequeue": ["ok"]})
+        self.assertEqual(dequeue_pr("o/r", 7, gh), "removed")
+        (call,) = gh.mutation_calls("dequeuePullRequest")
+        self.assertIn("id=PR_abc", call)
+
+    def test_dequeue_pr_error_then_merged(self):
+        gh = FakeGh([], [make_pr(state="MERGED")], mutations={"dequeue": [GhError("x")]})
+        self.assertEqual(dequeue_pr("o/r", 7, gh), "merged")
+
+    def test_dequeue_pr_error_not_in_queue(self):
+        gh = FakeGh([], [make_pr()], mutations={"dequeue": [GhError("x")]})
+        self.assertEqual(dequeue_pr("o/r", 7, gh), "removed")
+
+    def test_dequeue_pr_error_still_queued(self):
+        gh = FakeGh([], [make_pr(in_queue=True)], mutations={"dequeue": [GhError("original")]})
+        with self.assertRaisesRegex(GhError, "original"):
+            dequeue_pr("o/r", 7, gh)

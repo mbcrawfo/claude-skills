@@ -2,21 +2,46 @@
 
 from __future__ import annotations
 
+import calendar
 from collections.abc import Callable
 from dataclasses import dataclass
 import json
 import re
 import subprocess
+import time
 from urllib.parse import quote
 
 QUERY = """query($o:String!,$n:String!,$p:Int!){repository(owner:$o,name:$n){pullRequest(number:$p){
-  state isDraft mergeStateStatus headRefOid baseRefName
+  state isDraft mergeStateStatus headRefOid baseRefName isInMergeQueue
+  timelineItems(last:1,itemTypes:[REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{
+    ... on RemovedFromMergeQueueEvent{reason createdAt}}}
   reviewThreads(first:100){totalCount nodes{isResolved}}
   commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100){nodes{
     __typename
     ... on CheckRun{name status conclusion}
     ... on StatusContext{context state description}
   }}}}}}}}}"""
+
+QUEUE_QUERY = """query($o:String!,$n:String!,$b:String!){repository(owner:$o,name:$n){
+  mergeQueue(branch:$b){id configuration{mergeMethod}}}}"""
+
+NODE_ID_QUERY = "query($o:String!,$n:String!,$p:Int!){repository(owner:$o,name:$n){pullRequest(number:$p){id}}}"
+
+ENQUEUE_MUTATION = (
+    "mutation($id:ID!,$head:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$id,expectedHeadOid:$head})"
+    "{clientMutationId}}"
+)
+
+DEQUEUE_MUTATION = "mutation($id:ID!){dequeuePullRequest(input:{id:$id}){clientMutationId}}"
+
+# GitHub's removal reasons (for a PR taken out of a merge queue) mapped to the manager's tokens.
+# `merged` is not a removal; any other reason is "unknown".
+REMOVAL_REASONS = {
+    "failed_checks": "ci-failed",
+    "checks_timed_out": "ci-timeout",
+    "merge_conflict": "conflict",
+    "manual": "manual",
+}
 
 PASSING_CONCLUSIONS = ("SUCCESS", "SKIPPED", "NEUTRAL")
 RUNNING_STATES = ("PENDING", "EXPECTED")
@@ -50,18 +75,26 @@ class Summary:
     total: int
     not_done: int
     failed: int
+    in_queue: bool = False  # the PR is in GitHub's merge queue
+    removed: str | None = None  # token of the latest merge-queue removal; None for none or `merged`
+    removed_at: float | None = None  # that removal's createdAt, epoch seconds
 
     @property
     def conflict(self) -> bool:
         """The PR cannot merge as it stands because of conflicts with its base."""
         return self.merge in ("DIRTY", "CONFLICTING")
 
-    def reasons(self) -> str:
-        """Why the PR is not ready: a space-led list, empty when it is. The base branch is judged by the caller."""
+    def reasons(self, merge_queue: bool = False) -> str:
+        """Why the PR is not ready: a space-led list, empty when it is. The base branch is judged by the caller.
+
+        With `merge_queue`, a PR behind its base is ready: GitHub's merge queue brings it up to date itself.
+        """
         reasons = []
         if self.draft:
             reasons.append("draft")
-        if self.merge not in ("CLEAN", "HAS_HOOKS"):
+        if self.in_queue:
+            reasons.append("in-merge-queue")
+        if self.merge not in ("CLEAN", "HAS_HOOKS") and not (merge_queue and self.merge == "BEHIND"):
             reasons.append(f"merge={self.merge}")
         if self.total == 0:
             reasons.append("no-checks")
@@ -97,6 +130,11 @@ def summarize(pr: dict) -> Summary:
     base = pr["baseRefName"]
     if not isinstance(base, str):
         raise TypeError("baseRefName is not a string")
+    removed = removed_at = None
+    events = (pr.get("timelineItems") or {}).get("nodes") or []
+    if events and events[-1].get("reason") != "merged":
+        removed = REMOVAL_REASONS.get(events[-1]["reason"], "unknown")
+        removed_at = float(calendar.timegm(time.strptime(events[-1]["createdAt"], "%Y-%m-%dT%H:%M:%SZ")))
     return Summary(
         state=pr["state"],
         draft=bool(pr["isDraft"]),
@@ -108,6 +146,9 @@ def summarize(pr: dict) -> Summary:
         total=len(checks),
         not_done=sum(1 for done, _ in checks if not done),
         failed=sum(1 for done, ok in checks if done and not ok),
+        in_queue=bool(pr.get("isInMergeQueue")),
+        removed=removed,
+        removed_at=removed_at,
     )
 
 
@@ -139,6 +180,74 @@ def poll_pr(repo: str, pr: int, gh: Callable[[list[str]], str]) -> Summary:
         raise GhError(f"unexpected output: {out.strip()[:200]}") from exc
 
 
+def merge_queue_method(repo: str, base: str, gh: Callable[[list[str]], str]) -> str:
+    """The merge method of GitHub's merge queue on `base`: "merge", "squash" or "rebase".
+
+    "none" when the branch has no merge queue (no rules call is made then); "unknown" when there is one but
+    neither the queue's configuration (hidden without admin rights) nor the branch rules name the method.
+    Raises GhError when gh fails or answers something unexpected.
+    """
+    owner, _, name = repo.rpartition("/")
+    out = gh(["api", "graphql", "-f", f"query={QUEUE_QUERY}", "-f", f"o={owner}", "-f", f"n={name}", "-f", f"b={base}"])
+    try:
+        queue = json.loads(out)["data"]["repository"]["mergeQueue"]
+        if queue is None:
+            return "none"
+        method = (queue.get("configuration") or {}).get("mergeMethod")
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise GhError(f"unexpected output: {out.strip()[:200]}") from exc
+    if method:
+        return str(method).lower()
+    out = gh(["api", f"repos/{repo}/rules/branches/{quote(base, safe='/')}"])
+    try:
+        for rule in json.loads(out):
+            if rule.get("type") == "merge_queue":
+                return str(rule["parameters"]["merge_method"]).lower()
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise GhError(f"unexpected output: {out.strip()[:200]}") from exc
+    return "unknown"
+
+
+def pr_node_id(repo: str, pr: int, gh: Callable[[list[str]], str]) -> str:
+    owner, _, name = repo.rpartition("/")
+    out = gh(["api", "graphql", "-f", f"query={NODE_ID_QUERY}", "-f", f"o={owner}", "-f", f"n={name}", "-F", f"p={pr}"])
+    try:
+        node_id = json.loads(out)["data"]["repository"]["pullRequest"]["id"]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise GhError(f"unexpected output: {out.strip()[:200]}") from exc
+    if not isinstance(node_id, str) or not node_id:
+        raise GhError(f"unexpected output: {out.strip()[:200]}")
+    return node_id
+
+
+def enqueue_pr(repo: str, pr: int, head: str, gh: Callable[[list[str]], str]) -> None:
+    """Adds the PR to GitHub's merge queue if `head` is still its head commit.
+
+    Raises GhError with GitHub's message when it does not queue.
+    """
+    node_id = pr_node_id(repo, pr, gh)
+    gh(["api", "graphql", "-f", f"query={ENQUEUE_MUTATION}", "-f", f"id={node_id}", "-f", f"head={head}"])
+
+
+def dequeue_pr(repo: str, pr: int, gh: Callable[[list[str]], str]) -> str:
+    """Takes the PR out of GitHub's merge queue: "removed", or "merged" when it had already merged.
+
+    GitHub's error text for a PR that is not queued is undocumented, so on a mutation error this polls the PR:
+    MERGED gives "merged"; OPEN and not in the queue gives "removed"; otherwise the original GhError is raised.
+    """
+    node_id = pr_node_id(repo, pr, gh)
+    try:
+        gh(["api", "graphql", "-f", f"query={DEQUEUE_MUTATION}", "-f", f"id={node_id}"])
+    except GhError as exc:
+        s = poll_pr(repo, pr, gh)
+        if s.state == "MERGED":
+            return "merged"
+        if s.state == "OPEN" and not s.in_queue:
+            return "removed"
+        raise exc
+    return "removed"
+
+
 def check_once(
     repo: str,
     branch: str,
@@ -147,6 +256,7 @@ def check_once(
     sleep: Callable[[float], None],
     confirm_seconds: float = 30,
     base: str | None = None,
+    merge_queue: bool = False,
 ) -> str:
     """Checks the branch's PR now and returns exactly one line:
 
@@ -173,7 +283,7 @@ def check_once(
             return f"ERROR gh api graphql on PR {pr}: {exc}"
         if s.state in ("MERGED", "CLOSED"):
             return f"{s.state} {pr}"
-        reasons = s.reasons()
+        reasons = s.reasons(merge_queue)
         polls += 1
         if not reasons:
             if prev == s:
