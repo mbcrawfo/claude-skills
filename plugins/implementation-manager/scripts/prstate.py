@@ -204,7 +204,6 @@ def merge_queue_method(repo: str, base: str, gh: Callable[[list[str]], str]) -> 
             if rule.get("type") == "merge_queue":
                 method = (rule.get("parameters") or {}).get("merge_method")
                 return str(method).lower() if method else "unknown"
-                return str((rule.get("parameters") or {}).get("merge_method")).lower()
     except (ValueError, KeyError, TypeError, AttributeError) as exc:
         raise GhError(f"unexpected output: {out.strip()[:200]}") from exc
     return "unknown"
