@@ -18,6 +18,8 @@ Not met because the check (or the same-sha verdict) says not covered: send the c
 
 ## Merge
 
+In merge-queue mode (the `queue merge-queue` line of `run.py status <run>`), a PR to `<base>` joins GitHub's merge queue instead: `run.py mq-add <run> <unit> <pr> <sha>`, `<sha>` the head the bar was checked on. Never `gh pr merge` for it: on a merge-queue branch that turns on auto-merge when the PR cannot join the queue at once. It prints `mq-added <unit> <pr>`; reply with one line, `<unit> PR #<pr> in the merge queue`. The PR is not merged yet: "After a merge" runs on the watcher's `MERGED`, not now. A refusal because the head moved: do nothing more, the watcher reports the new head. A refusal that says the PR is still in GitHub's merge queue (its undo failed): tell the owner in one line to remove it by hand. Any other refusal: file a decision item for the unit with the error, unless that cause for it is already an open item (`run.py item list <run>`), as for a failed merge. A unit PR into the integration branch, and every PR in any other mode, merges with `gh pr merge` as below; in integration mode only the final PR goes through the merge queue.
+
 `gh pr merge <pr> -R <repo> --<method> --match-head-commit <sha> && gh pr view <pr> -R <repo> --json state --jq .state`, which prints `MERGED`. If it fails because the head moved, do nothing more: the watcher reports the new head. For anything else (approval required, conflicts, branch protection), file a decision item for the unit with the error, unless that cause for it is already an open item (`run.py item list <run>`).
 
 ## After a merge
@@ -31,5 +33,6 @@ Not met because the check (or the same-sha verdict) says not covered: send the c
 
 | Thought | Reality |
 |---|---|
+| "Merge it with `gh pr merge`" (merge-queue mode, a PR to `<base>`) | `run.py mq-add`. `gh pr merge` may turn on auto-merge instead of queueing. |
 | "Part 1 merged, open the dependents' gates" | Not until part N: `merged --more` keeps the unit open. |
 | "I'll let the child know its PR merged" | It doesn't need to know, except a non-final part. Every message spends the 10-send budget. |

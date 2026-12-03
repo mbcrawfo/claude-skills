@@ -2,7 +2,7 @@
 
 This folder records known problems that are not fixed, and intentional choices that are known to be sub-optimal. Each active item has its own file, and the ID column links to it. When a PR fixes an item, that PR removes the row and deletes the file.
 
-Next id: `TD-0018`
+Next id: `TD-0020`
 
 ## Active items
 
@@ -31,3 +31,5 @@ Next id: `TD-0018`
 | Added | The date when the item was added, `YYYY-MM-DD` |
 | Impact | `Low` (cosmetic or local), `Medium` (makes work slower or can cause defects), `High` (can cause incorrect results, security problems or data loss) |
 | Description | One line: what is wrong |
+| [TD-0018](TD-0018-implementation-manager-pre-merge-queue-runs.md) | Open | 2026-12-03 | Low | implementation-manager runs begun before 0.11.0 on a base with a merge queue keep their mode, and their merges become decision items |
+| [TD-0019](TD-0019-implementation-manager-merge-queue-known-gaps.md) | Open | 2026-12-03 | Low | A failed `mq-add` rollback leaves a PR in GitHub's merge queue unrecorded; a push's effect on a queued PR is unconfirmed; a `dequeued:` hold gets no `STALLED` |

@@ -30,7 +30,9 @@ Child sessions run their commands in the foreground (Bash `timeout` 600000), and
 
 ## Push queue
 
-By default only one unit's PR is in flight at a time, so every other open PR doesn't sync and run CI again after each merge. That unit holds the *slot*, from the `go` that opens or updates its PR until the PR merges or closes, or the unit gives the slot up.
+*Push queue* is this plugin's own: the manager's order of push requests (`queue`, `NEXT`, the slot). GitHub's *merge queue* is a different thing: a branch feature that merges PRs after checks on a merge group. Docs and output here say "push queue" and "merge queue" and never the bare word where either could be meant.
+
+The queue has three modes: `serial`, `parallel` and `merge-queue`. `init` picks `merge-queue` when `<base>` has a merge queue (else `serial`), and refuses `serial` and `parallel` on such a base. Serial mode: only one unit's PR is in flight at a time, so every other open PR doesn't sync and run CI again after each merge. That unit holds the *slot*, from the `go` that opens or updates its PR until the PR merges or closes, or the unit gives the slot up.
 
 - A covered request from the slot holder gets `go` at once. A covered request from any other unit gets `go` if the slot is free and no other unit is first in the queue, and is queued otherwise. A request that is not covered gets `redo` at once, wherever the unit stands, so it can fix things while it waits.
 - The queue serves units that already have an open PR and gave up the slot first, then everyone else, each in the order they asked.
@@ -39,6 +41,8 @@ By default only one unit's PR is in flight at a time, so every other open PR doe
 - When the slot frees, the watcher reports `NEXT` for the first queued request. The manager checks it again and answers `go`; the child's sync on `go` keeps the waiting request from going stale.
 - A request after the unit's last PR merged gets `redo <sha> pr-merged`, and the manager asks the owner whether it becomes a follow-up.
 - Parallel mode (`set queue parallel`, only when the owner asks) answers every covered request with `go` at once. Requests still in the push queue when it is turned on are answered again, one `go` each.
+- Merge-queue mode answers every covered request with `go` at once, like parallel mode, and the manager adds each ready PR to GitHub's merge queue, which brings it up to date and runs its checks on the merge group. `run.py mq-add` does that with the GraphQL `enqueuePullRequest` mutation (with `expectedHeadOid`) and records the PR in the unit's `merge_queue` entry. It does not use `gh pr merge`: on a merge-queue branch that calls `enablePullRequestAutoMerge`, which turns on auto-merge when the PR cannot join the queue at once. `gh` has no dequeue command either, so `run.py mq-remove` uses `dequeuePullRequest`; where GitHub's error is unclear it polls the PR (merged, still queued, or out). Only a PR into `<base>` joins the merge queue; in integration mode that is the final PR, and unit PRs into the integration branch merge directly.
+- A PR in the merge queue must leave it when it is no longer fit to merge. `runstate.dequeue_due` derives this from the run state, so no trigger can forget a mark: the unit is held or stopped, it merges after an unmerged unit, a push was approved (`go`), or (the final PR) the integration branch blocks it. Every locked command compares before and after and prints `mq-remove <unit> <pr>` for each unit that became due; `status` lists `mq-remove due` under "needs the manager" until `mq-remove` runs, so a missed line is not lost. The state is written before the manager's `gh` call, so the watcher does not report the manager's own removal as `DEQUEUED`. Whether a push removes a queued PR on its own is unconfirmed (TD-0019), so the `go` makes the PR due first.
 
 ### Holds and ordering
 
@@ -86,7 +90,7 @@ The manager merges a PR when all of these hold:
 - No approved push is outstanding for the unit (`status` does not list `push approved for <unit>`), so a stale head is never merged while the child pushes a newer one.
 - In integration-branch mode: no integration sync is in flight (unit PRs), no late unit or ORPHAN PR is still out (the final PR), the PR targets the integration branch (unit PRs) or the base (the final PR), and the final PR is not one the owner merges.
 
-The child need not be idle: it cannot push without a `go`, an outstanding `go` holds the merge, and the merge uses `gh pr merge --match-head-commit <sha>`.
+The child need not be idle: it cannot push without a `go`, an outstanding `go` holds the merge, and the merge uses `gh pr merge --match-head-commit <sha>`. In merge-queue mode, for a PR into `<base>`, the merge step is `run.py mq-add` (the head is checked by `expectedHeadOid`), and the PR merges later, when the watcher reports `MERGED`.
 
 ## Integration-branch mode
 
@@ -130,11 +134,12 @@ The period is the `retention_days` option (`userConfig` in `plugin.json`, defaul
 | `REQUEST <unit> <sha> <branch>` | A new request in `requests.log`. Every request is reported at once, whatever the queue, except one the manager already answered (`go`, `redo` or `queue` for that sha) before a wait read it. Malformed lines are skipped and listed by `status`. |
 | `PENDING <unit> <sha> <branch>` | The request is still unanswered 15 minutes after its `REQUEST`; reported once per request. |
 | `NEXT <unit> <sha>` | The slot is free and this queued request is first in line. |
-| `READY <unit> <pr> <sha>` | Open, not draft, mergeable, at least one check and every check passed, no unresolved review thread; confirmed by a second poll 30 s later. Not reported while the unit has an unanswered or queued request, while it is pushing after a `go`, while it is held or an `--after` unit has neither merged nor stopped, or, in serial mode, while another unit holds the slot. |
+| `READY <unit> <pr> <sha>` | Open, not draft, mergeable, at least one check and every check passed, no unresolved review thread; confirmed by a second poll 30 s later. Not reported while the unit has an unanswered or queued request, while its PR is in GitHub's merge queue, while it is pushing after a `go`, while it is held or an `--after` unit has neither merged nor stopped, or, in serial mode, while another unit holds the slot. |
 | `REMIND <unit> <pr> <sha>` | Still ready and unmerged 30 minutes after `READY`. Not reported while the unit is held or an `--after` unit has neither merged nor stopped. |
 | `MERGED <unit> <pr>`, `CLOSED <unit> <pr>` | Only for a PR the watcher saw open and the manager has not recorded. |
 | `ORPHAN <unit> <pr>` | A PR opened on a done unit's branch after its last merge; the manager asks the owner whether to merge or close it. |
-| `BEHIND <unit> <pr> <sha>` | The slot holder's PR (every open PR in parallel mode) is behind the base and the repository requires up-to-date branches. |
+| `BEHIND <unit> <pr> <sha>` | The slot holder's PR (every open PR in parallel mode) is behind the base and the repository requires up-to-date branches. Never reported for a PR into the base in merge-queue mode: GitHub's merge queue brings it up to date. |
+| `DEQUEUED <unit> <pr> <sha7> <reason>` | Merge-queue mode: the PR is open and no longer in GitHub's merge queue, its head is the one that was added, and the manager did not take it out (no `mq-remove` due). Confirmed by a second poll like `READY`. The reason is GitHub's, reduced to `ci-failed`, `ci-timeout`, `conflict`, `manual` or `unknown`. GitHub gives no run URL: the child finds the failing `merge_group` run. |
 | `STUCK <unit> <pr> <reasons>` | The slot holder's PR has had failing checks, unresolved threads or a conflict for 20 minutes, with no new request and no `go` waiting to be pushed. |
 | `STUCK <unit> - no-push` | The holder got `go` but no new head appeared within 30 minutes (the PR number, when it has one, takes the place of `-`). |
 | `STUCK <unit> - syncing` | Integration mode: the integration child announced a conflicted base merge an hour ago and has not asked to push; unit merges wait on it. Reported once per announcement. |

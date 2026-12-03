@@ -138,11 +138,17 @@ If the removal fails because the PR already merged, the manager handles it as th
 These GitHub behaviors were not checked against a real repository during the design. The builder confirms each one (docs, or a throwaway repo with a merge queue) before relying on it, and records anything that differs in this document:
 
 1. The detection query, what it returns for a branch protected by a ruleset versus classic branch protection, and where it gives the queue's merge method.
+   - Found (2026-12-03): `repository { mergeQueue(branch: $base) { id configuration { mergeMethod } } }` is null without a queue and works for rulesets and classic protection. `configuration` was null on every repo without admin rights, so the method falls back to the rules endpoint's `merge_queue` rule (`parameters.merge_method`), and is unknown for classic protection without admin.
 2. `gh pr merge` on a merge-queue branch: it enqueues rather than merges, honors `--match-head-commit`, and how it treats a method flag.
+   - Found: it calls `enablePullRequestAutoMerge` (auto-merge when the PR cannot queue at once), honours `--match-head-commit`, and ignores method flags with a warning. The manager uses GraphQL `enqueuePullRequest` instead, which only queues at once.
 3. `mergeStateStatus` of a PR that is ready to enqueue on such a branch. Readiness today requires `CLEAN` or `HAS_HOOKS`; if GitHub reports `BLOCKED` until the merge group passes, `READY` would never fire and readiness needs a merge-queue rule.
+   - Found: `CLEAN` for a PR ready to queue (ruleset and classic), `BLOCKED` or `DIRTY` when not, `CLEAN` or `UNKNOWN` while queued. No merge-queue `BLOCKED` rule is needed.
 4. The GraphQL fields for queue membership and for the removal reason and run.
+   - Found: `isInMergeQueue`, `mergeQueueEntry { state position }`, and the timeline item `RemovedFromMergeQueueEvent { reason createdAt }`. Reasons seen: `merged`, `failed_checks`, `checks_timed_out`, `merge_conflict`, `manual`. There is no run URL.
 5. That a push to a queued PR removes it from the queue.
+   - Unconfirmed. The design does not depend on it: `go` makes the PR due for removal, so the manager takes it out before the child pushes (TD-0019).
 6. How to remove a PR from the queue (`dequeuePullRequest` or a `gh` command), and what it returns for a PR that already merged.
+   - Found: GraphQL `dequeuePullRequest(input: {id})`, with the PR's node id; `gh` has no command. GitHub's error texts for a PR not queued or already merged are unconfirmed, so `mq-remove` confirms by polling the PR's state.
 
 ## Left to the builder
 

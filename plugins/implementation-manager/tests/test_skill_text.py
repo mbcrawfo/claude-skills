@@ -83,5 +83,23 @@ class ReferencesTest(unittest.TestCase):
             self.assertTrue("same" in line and "sha" in line, line)
 
 
+class MergeQueueTextTest(unittest.TestCase):
+    events = (REFERENCES / "events.md").read_text(encoding="utf-8")
+
+    def test_dequeued_has_an_event_row(self):
+        self.assertTrue(any(line.startswith("| `DEQUEUED") for line in self.events.splitlines()))
+
+    def test_merge_bar_names_mq_add(self):
+        self.assertIn("run.py mq-add", (REFERENCES / "merge-bar.md").read_text(encoding="utf-8"))
+
+    def test_mq_remove_lines_handled(self):
+        self.assertIn("mq-remove due", self.events)
+        self.assertIn("mq-remove <unit> <pr>", self.events)
+
+    def test_orphan_row_runs_mq_remove(self):
+        row = next(line for line in self.events.splitlines() if line.startswith("| `ORPHAN"))
+        self.assertIn("mq-remove", row)
+
+
 if __name__ == "__main__":
     unittest.main()
