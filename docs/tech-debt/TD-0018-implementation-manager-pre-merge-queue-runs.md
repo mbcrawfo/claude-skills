@@ -2,11 +2,11 @@
 
 ## Problem
 
-A run begun before implementation-manager 0.11.0 stores its push queue mode (`serial` or `parallel`) in `run.json`, and `load` keeps it. If the base branch has a merge queue, the manager merges with `gh pr merge`, which on such a branch enables auto-merge or enqueues the PR. The merge then comes back `OPEN`, not `MERGED`, and the manager files a decision item for it. See [`merge-bar.md`](../../plugins/implementation-manager/skills/implementation-manager/references/merge-bar.md) and the design, [`2026-12-03-implementation-manager-merge-queue-design.md`](../superpowers/specs/2026-12-03-implementation-manager-merge-queue-design.md).
+A run begun before implementation-manager 0.11.0 stores its push queue mode (`serial` or `parallel`) in `run.json`, and `load` keeps it. `run.py set <run> queue merge-queue` already works on such a run: `load` backfills the new fields and `set` checks the mode against the base's merge queue. What is missing is skill text that tells the manager to use it, and a guard for PRs and the slot in flight when it switches. If the base branch has a merge queue, the manager merges with `gh pr merge`, which on such a branch enables auto-merge or enqueues the PR. The merge then comes back `OPEN`, not `MERGED`, and the manager files a decision item for it. See [`merge-bar.md`](../../plugins/implementation-manager/skills/implementation-manager/references/merge-bar.md) and the design, [`2026-12-03-implementation-manager-merge-queue-design.md`](../superpowers/specs/2026-12-03-implementation-manager-merge-queue-design.md).
 
 ## Why it exists
 
-Migrating a stored run to `merge-queue` mode would need a state migration for runs in unknown states (PRs in flight, slots held). The owner can finish such a run, or start a new one, so it was not worth the code.
+Switching a run in flight needs care for PRs already open and a slot that is held, and the skill text does not mention it. The owner can finish such a run, or start a new one, so it was not worth the work.
 
 ## Impact
 
@@ -14,7 +14,7 @@ Low. It affects only a run that started before 0.11.0 and is still open after th
 
 ## Proposed fix
 
-Let `run.py set <run> queue merge-queue` migrate a run with no PR in flight, and have `load` print a one-line warning when a stored mode disagrees with the base's merge queue.
+Tell the manager in the skill text to run `set <run> queue merge-queue` when `status` shows a mode that disagrees with the base, after it checks that no PR is in flight. Add a guard in `set` for open PRs and a held slot.
 
 ## Trigger
 

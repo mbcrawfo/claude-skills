@@ -32,7 +32,7 @@ During the run:
 
 - Each child does the work for its unit and reviews it with `/branch-review:review`.
 - A child must get approval from the manager before each push. The manager gives approval only when a clean review covers the commit.
-- If the base branch has a merge queue, the children push in parallel. The manager adds their PRs to the merge queue. A merge queue is a GitHub feature. Otherwise, one child at a time pushes to its PR and the other children wait, unless you tell the manager to use parallel pushes.
+- A merge queue is a GitHub feature. If the base branch has a merge queue, the children push in parallel, and the manager adds their PRs to the merge queue. If the base branch has no merge queue, one child at a time pushes to its PR and the other children wait. You can tell the manager to use parallel pushes.
 - When the manager or a child needs an answer or an action from you, the manager puts an item in a queue. An item is a question, an escalated review finding, a command for you to run, or a decision that the manager asks you to make. The manager shows you one item at a time, and the items of one child come together. To answer an item later, tell the manager to park it. When you are ready, tell the manager to go back to it. The tracker shows the parked items.
 - If an item blocks the merge, the PR of that unit does not merge until you answer. An escalated review finding always blocks the merge.
 - At the end, the manager offers to archive the child sessions.
