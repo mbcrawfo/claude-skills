@@ -1,6 +1,7 @@
 """The run watcher: block until one event for the manager, print it as one line, and exit.
 
-Events are push requests (new, or still unanswered), queue turns and PR changes.
+Events are push requests (new, or still unanswered), queue turns and PR changes. In merge-queue mode a PR that
+GitHub's merge queue removes without merging it is reported as DEQUEUED.
 """
 
 from __future__ import annotations
@@ -17,9 +18,11 @@ from runstate import (
     SHA_RE,
     SYNCING_MARK,
     UNIT_RE,
+    dequeue_due,
     integration_unit,
     load,
     locked,
+    pushes_parallel,
     queue_head,
     reportable,
     wrong_base,
@@ -35,7 +38,10 @@ BAD_REQUESTS_KEPT = 20
 GH_FAILURES_FOR_ERROR = 10
 
 # PR event kinds in priority order; NEXT is checked between ORPHAN and BEHIND.
-READY, REMIND, ENDED, SYNCED, ORPHAN, BEHIND, STUCK, STALLED = range(8)
+DEQUEUED, READY, REMIND, ENDED, SYNCED, ORPHAN, BEHIND, STUCK, STALLED = range(9)
+
+# Clock skew allowed between this machine and GitHub when a removal event is compared with the enqueue time.
+SKEW_SECONDS = 60.0
 
 
 def _note_bad(state: dict, line: str) -> None:
@@ -226,6 +232,41 @@ def _setter(marks: dict, **values: object) -> Callable[[], None]:
     return lambda: marks.update(values)
 
 
+def _dequeue_events(
+    state: dict,
+    unit: str,
+    summary: Summary,
+    marks: dict,
+    entry: dict | None,
+    now: float,
+    timings: Timings,
+    events: list[tuple[int, str, Callable[[], None]]],
+) -> None:
+    """Report `DEQUEUED <unit> <pr> <sha7> <reason>` when GitHub's merge queue dropped the unit's open PR.
+
+    The PR must stay out of the queue, at the head the manager enqueued, for `confirm_seconds`; a new head or a
+    removal the manager made (a hold, stop or other `dequeue_due` reason) is not a drop. The reason is the latest
+    removal event when it came after the enqueue, else `unknown`. Reporting clears the unit's merge-queue entry.
+    """
+    if entry is None or summary.in_queue or summary.head != entry["head"] or dequeue_due(state, unit) is not None:
+        marks.pop("dequeue_seen", None)
+        return
+    key = f"{entry['pr']} {entry['head']} {entry['at']}"
+    seen = marks.get("dequeue_seen")
+    if seen is None or seen["key"] != key:
+        seen = marks["dequeue_seen"] = {"key": key, "at": now}
+    if now - seen["at"] < timings.confirm_seconds:
+        return
+    after = summary.removed_at is not None and summary.removed_at >= entry["at"] - SKEW_SECONDS
+    reason = summary.removed if after and summary.removed else "unknown"
+
+    def clear() -> None:
+        state["units"][unit]["merge_queue"] = None
+        marks.pop("dequeue_seen", None)
+
+    events.append((DEQUEUED, f"DEQUEUED {unit} {entry['pr']} {summary.head[:7]} {reason}", clear))
+
+
 def _unit_events(
     state: dict, unit: str, summary: Summary | None, now: float, timings: Timings
 ) -> list[tuple[int, str, Callable[[], None]]]:
@@ -234,8 +275,11 @@ def _unit_events(
     slot = state["slot"]
     serial = state["queue_mode"] == "serial"
     holder = slot is not None and slot["unit"] == unit
-    # BEHIND and STUCK are for the slot holder only, or for every open PR in parallel mode.
-    responsible = holder or not serial
+    merge_queue_mode = state["queue_mode"] == "merge-queue"
+    # BEHIND and STUCK are for the slot holder only, or for every open PR when pushes are parallel. BEHIND is never
+    # reported in merge-queue mode: GitHub's merge queue brings the PR up to date itself.
+    responsible = holder or pushes_parallel(state)
+    entry = state["units"][unit]["merge_queue"]  # the unit's PR in GitHub's merge queue, if the manager put it there
     pending = any(entry["unit"] == unit for entry in state["pending"])
     # The owner merges the final PR: it is reported as FINAL-READY, once per head and never reminded.
     owner_final = unit == integration_unit(state) and (state.get("integration") or {}).get("final_merge") == "owner"
@@ -247,7 +291,7 @@ def _unit_events(
             events.append((STUCK, f"STUCK {unit} {pr} no-push", _setter(marks, no_push_at=slot["at"])))
 
     if summary is None or summary.state != "OPEN":
-        for key in ("candidate", "fail_since", "signature"):
+        for key in ("candidate", "fail_since", "signature", "dequeue_seen"):
             marks.pop(key, None)
     if summary is None:
         if serial and holder:
@@ -270,8 +314,8 @@ def _unit_events(
 
     head = summary.head
     ready_key = f"{pr} {head}"
-    reasons = summary.reasons()
-    waiting = pending or any(entry["unit"] == unit for entry in state["queue"])
+    reasons = summary.reasons(merge_queue=merge_queue_mode and summary.base == state["base"])
+    waiting = pending or entry is not None or any(item["unit"] == unit for item in state["queue"])
     if "go_head" in marks and marks["go_head"] != head:
         marks.pop("go_head")  # the push after the last go has landed
     # After a go, the old head is not READY: the child is about to push.
@@ -299,7 +343,9 @@ def _unit_events(
         ):
             events.append((REMIND, f"REMIND {unit} {pr} {head}", _setter(marks, remind_head=ready_key)))
 
-    if responsible and summary.merge == "BEHIND" and marks.get("behind_head") != head:
+    _dequeue_events(state, unit, summary, marks, entry, now, timings, events)
+
+    if responsible and not merge_queue_mode and summary.merge == "BEHIND" and marks.get("behind_head") != head:
         events.append((BEHIND, f"BEHIND {unit} {pr} {head}", _setter(marks, behind_head=head)))
 
     if summary.failed or summary.unresolved or summary.conflict:
@@ -343,7 +389,8 @@ def pr_event(
 ) -> str | None:
     """Apply one PR poll to the marks and return at most one event line, the first by kind and then unit order.
 
-    Every polled unit's tracking marks are updated; only the reported event's mark is set. `orphans` (a done
+    Every polled unit's tracking marks are updated; only the reported event's mark is set. `DEQUEUED` (GitHub's
+    merge queue dropped a PR the manager enqueued) comes before everything else. `orphans` (a done
     unit's open PR) are reported as `ORPHAN <unit> <pr>`, once per PR. `before_behind` (the queue's NEXT) is
     asked after READY, REMIND, MERGED/CLOSED, SYNCED and ORPHAN and before BEHIND, STUCK and STALLED.
     `synced` maps the integration unit to the branch head seen this poll; when that is the unit's outstanding
@@ -374,7 +421,7 @@ def pr_event(
     if ORPHAN not in found:
         for kind, entry in final:
             found.setdefault(kind, []).append(entry)
-    for kind in (READY, REMIND, ENDED, SYNCED, ORPHAN, None, BEHIND, STUCK, STALLED):
+    for kind in (DEQUEUED, READY, REMIND, ENDED, SYNCED, ORPHAN, None, BEHIND, STUCK, STALLED):
         if kind is None:
             line = before_behind() if before_behind else None
             if line:
@@ -446,12 +493,14 @@ def _apply_poll(
 
 
 def _next_poll_at(state: dict, polled_at: float, poll_seconds: float, confirm_seconds: float) -> float:
-    """The next PR poll: `poll_seconds` on, or sooner when a READY candidate's confirm time comes first."""
+    """The next PR poll: `poll_seconds` on, or sooner when a READY candidate's or a DEQUEUED confirm time comes first."""
     due = polled_at + poll_seconds
     for name, marks in state["marks"].items():
-        candidate = marks.get("candidate") if name != NEXT_MARK else None
-        if candidate and candidate["at"] + confirm_seconds > polled_at:
-            due = min(due, candidate["at"] + confirm_seconds)
+        if name == NEXT_MARK:
+            continue
+        for mark in (marks.get("candidate"), marks.get("dequeue_seen")):
+            if mark and mark["at"] + confirm_seconds > polled_at:
+                due = min(due, mark["at"] + confirm_seconds)
     return due
 
 
