@@ -493,7 +493,7 @@ def _apply_poll(
 
 
 def _next_poll_at(state: dict, polled_at: float, poll_seconds: float, confirm_seconds: float) -> float:
-    """The next PR poll: `poll_seconds` on, or sooner when a READY candidate's or a DEQUEUED confirm time comes first."""
+    """The next PR poll: `poll_seconds` on, or sooner when a READY or DEQUEUED confirm time comes first."""
     due = polled_at + poll_seconds
     for name, marks in state["marks"].items():
         if name == NEXT_MARK:
