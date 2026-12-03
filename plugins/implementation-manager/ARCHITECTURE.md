@@ -143,7 +143,7 @@ The period is the `retention_days` option (`userConfig` in `plugin.json`, defaul
 | `STUCK <unit> <pr> <reasons>` | The slot holder's PR has had failing checks, unresolved threads or a conflict for 20 minutes, with no new request and no `go` waiting to be pushed. |
 | `STUCK <unit> - no-push` | The holder got `go` but no new head appeared within 30 minutes (the PR number, when it has one, takes the place of `-`). |
 | `STUCK <unit> - syncing` | Integration mode: the integration child announced a conflicted base merge an hour ago and has not asked to push; unit merges wait on it. Reported once per announcement. |
-| `STALLED <unit> <pr> head=<sha7><reasons>` | An open PR with nothing changed for the stall period (default 3 hours). Not reported while the unit is held, unless the hold's reason starts with `answer sent:`. |
+| `STALLED <unit> <pr> head=<sha7><reasons>` | An open PR with nothing changed for the stall period (default 3 hours). Not reported while the unit is held, unless the hold's reason starts with `answer sent:` or `dequeued:` (holds that wait on the child). |
 | `ERROR <message>` | `gh` failed 10 PR polls in a row, or the run folder could not be read. |
 | `SYNCED <unit> <sha>` | Integration mode: the integration branch's head equals the integration unit's outstanding `go`. The manager runs `run.py synced`. |
 | `FINAL-READY <unit> <pr> <sha>` | Integration mode, `final merge: owner`: the final PR is ready, in place of `READY`, and gets no `REMIND`. The owner merges it, never the manager. |

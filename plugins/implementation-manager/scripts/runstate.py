@@ -24,6 +24,8 @@ _RETRY_SHARING = os.name == "nt"
 SHARING_TRIES = 40
 SHARING_DELAY = 0.05
 LOCK_FILE = "run.lock"
+# A hold whose reason starts with one of these waits on the child, so it can still be reported STALLED.
+CHILD_HOLD_PREFIXES = ("answer sent:", "dequeued:")
 REQUESTS = "requests.log"
 PUSHES = "pushes.log"
 GATES = "gates.log"
@@ -904,9 +906,9 @@ def hold(run_dir: Path, state: dict, unit: str, reason: str, now: float) -> None
     """Hold a unit's merge, with a one-line reason, until `release`, `merged`, `closed` or `stop`.
 
     A held unit is not mergeable: it is not reported READY or REMIND, not STALLED unless the reason starts with
-    `answer sent:` (that hold waits on the child), and never heads the queue, and `go` and `queue` refuse it. Its
-    pending and queued requests are answered `redo held`, and it gives up the slot. A `go` it has not pushed yet
-    stays outstanding, as for `yield`.
+    `answer sent:` or `dequeued:` (those holds wait on the child), and never heads the
+    queue, and `go` and `queue` refuse it. Its pending and queued requests are answered `redo held`, and it gives
+    up the slot. A `go` it has not pushed yet stays outstanding, as for `yield`.
     """
     record = unit_record(state, unit)
     if "\n" in reason or "\r" in reason or not reason.strip():

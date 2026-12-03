@@ -13,6 +13,7 @@ from typing import Callable
 
 from prstate import GhError, Summary, branch_head, find_open_pr, poll_pr
 from runstate import (
+    CHILD_HOLD_PREFIXES,
     NEXT_MARK,
     REQUESTS,
     SHA_RE,
@@ -376,9 +377,10 @@ def _unit_events(
     seen_since = marks.get("signature")
     if seen_since is None or seen_since["key"] != signature:
         seen_since = marks["signature"] = {"key": signature, "at": now}
-    # A hold waits on purpose, so it is not stalled; an `answer sent:` hold waits on the child, so it can be.
+    # A hold waits on purpose, so it is not stalled; an `answer sent:` or `dequeued:` hold waits on the child,
+    # so it can be.
     hold = state["units"][unit]["hold"]
-    held = hold is not None and not hold["reason"].startswith("answer sent:")
+    held = hold is not None and not hold["reason"].startswith(CHILD_HOLD_PREFIXES)
     if not held and now - seen_since["at"] >= timings.stall_seconds and marks.get("stalled_key") != signature:
         line = f"STALLED {unit} {pr} head={head[:7]}{reasons}"
         events.append((STALLED, line, _setter(marks, stalled_key=signature)))

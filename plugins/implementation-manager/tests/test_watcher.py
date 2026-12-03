@@ -862,6 +862,14 @@ class HoldTests(PrTestCase):
         self.assertEqual(line, f"STALLED a 7 head={SHA_A7}")
         self.assertNotIn("ready_head", load(self.dir)["marks"]["a"])
 
+    def test_stalled_while_held_dequeued(self):
+        # A `dequeued:` hold waits on the child to ask again, like `answer sent:`.
+        with locked(self.dir) as state:
+            hold(self.dir, state, "a", "dequeued: ci-failed", self.clock.now())
+        gh = self.gh_a(make_pr())
+        line = self.wait(gh, sleeps=2000, stall_seconds=3600, remind_seconds=1e9)
+        self.assertEqual(line, f"STALLED a 7 head={SHA_A7}")
+
     def test_no_stalled_while_held_for_another_reason(self):
         with locked(self.dir) as state:
             hold(self.dir, state, "a", "own session: naming", self.clock.now())

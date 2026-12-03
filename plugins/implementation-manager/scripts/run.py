@@ -57,7 +57,7 @@ The run folder is always the first argument after the subcommand:
   redo <dir> <unit> <sha> <reasons...>
   hold <dir> <unit> <reason...>     hold the unit's merge: no READY or REMIND, no go, not first in the queue;
                                     frees the slot, drops the queue entry, answers waiting requests redo <sha> held;
-                                    no STALLED unless the reason starts with "answer sent:"
+                                    no STALLED unless the reason starts with "answer sent:" or "dequeued:"
   release <dir> <unit>              lift the hold, restart the stall clock, report a ready PR READY again
   queue <dir> <unit> <sha>          line a covered request up behind the slot holder; refuses a held unit, and
                                     the holder unless an --after unit blocks it (it then gives up the slot)
