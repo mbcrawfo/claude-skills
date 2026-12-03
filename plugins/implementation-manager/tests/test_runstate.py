@@ -432,7 +432,7 @@ class OptionTests(RunStateTestCase):
         self.assertEqual(state["wip"], 3)
         set_option(state, "wip", "none")
         self.assertIsNone(state["wip"])
-        set_option(state, "queue", "parallel")
+        set_option(state, "queue", "parallel", "none")
         self.assertEqual(state["queue_mode"], "parallel")
 
     def test_bad_options_rejected(self):
@@ -692,7 +692,7 @@ class SlotTests(RunStateTestCase):
     def test_parallel_go_ignores_the_queue(self):
         state = self.setup_units("a", "b")
         enqueue(self.dir, state, "b", SHA2, 6.0)
-        set_option(state, "queue", "parallel")
+        set_option(state, "queue", "parallel", "none")
         go(self.dir, state, "a", SHA1, 7.0)
         self.assertEqual(self.pushes(), f"a go {SHA1}\n")
 
@@ -866,7 +866,7 @@ class SlotTests(RunStateTestCase):
         state = self.setup_units("a", "b")
         go(self.dir, state, "a", SHA1, 5.0)
         enqueue(self.dir, state, "b", SHA2, 6.0)
-        set_option(state, "queue", "parallel")
+        set_option(state, "queue", "parallel", "none")
         self.assertEqual([entry["unit"] for entry in state["queue"]], ["b"])
 
     def test_merged_frees_slot_and_marks_done(self):
@@ -2239,6 +2239,44 @@ class MergeQueueStateTest(RunStateTestCase):
         state["integration"] = dict(INTEGRATION, final_gate=False)
         with self.assertRaisesRegex(RunError, "rebase"):
             set_option(state, "queue", "merge-queue", "rebase")
+
+    def test_set_queue_needs_the_detection(self):
+        state = self.init()
+        with self.assertRaisesRegex(RunError, "detected"):
+            set_option(state, "queue", "parallel")
+        self.assertEqual(state["queue_mode"], "serial")
+
+    def test_bad_queue_mode_names_the_push_queue(self):
+        state = self.init()
+        with self.assertRaisesRegex(RunError, "push queue mode must be one of"):
+            set_option(state, "queue", "fast", "none")
+
+    def test_leaving_merge_queue_refused_while_a_unit_is_in_it(self):
+        state = self.mq()
+        self.ready(state)
+        state["marks"]["u1"] = {"pr": 7, "head": SHA1}
+        record_enqueued(state, "u1", 7, SHA1, NOW)
+        with self.assertRaisesRegex(RunError, "'u1' is in the merge queue"):
+            set_option(state, "queue", "serial", "none")
+        self.assertEqual(state["queue_mode"], "merge-queue")
+
+    def test_leaving_an_unknown_method_queue_needs_a_method(self):
+        state = self.mq("unknown")
+        self.assertIsNone(state["method"])
+        with self.assertRaisesRegex(RunError, "--method"):
+            set_option(state, "queue", "serial", "none")
+        with self.assertRaisesRegex(RunError, "method must be one of"):
+            set_option(state, "queue", "serial", "none", "fast")
+        set_option(state, "queue", "serial", "none", "merge")
+        self.assertEqual((state["queue_mode"], state["method"], state["merge_queue"]), ("serial", "merge", None))
+
+    def test_method_is_refused_when_it_has_no_use(self):
+        state = self.mq("squash")
+        with self.assertRaisesRegex(RunError, "--method applies only"):
+            set_option(state, "queue", "serial", "none", "merge")
+        self.assertEqual(state["method"], "squash")
+        set_option(state, "queue", "serial", "none")
+        self.assertEqual((state["queue_mode"], state["method"]), ("serial", "squash"))
 
     def test_pushes_parallel(self):
         state = self.mq()

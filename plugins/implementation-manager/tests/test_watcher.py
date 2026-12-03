@@ -546,7 +546,7 @@ class ReadyTests(PrTestCase):
         if mode == "parallel":
             with locked(self.dir) as state:
                 yield_slot(state, "a", "test", self.clock.now())
-                set_option(state, "queue", "parallel")
+                set_option(state, "queue", "parallel", "none")
         append(self.dir, f"a push {HEAD_B} feat/a\n")
         gh = self.gh_a(make_pr())
         self.assertEqual(self.wait(gh), f"REQUEST a {HEAD_B} feat/a")
@@ -719,7 +719,7 @@ class BehindStuckStalledTests(PrTestCase):
         self.add_b()
         with locked(self.dir) as state:
             yield_slot(state, "a", "test", self.clock.now())
-            set_option(state, "queue", "parallel")
+            set_option(state, "queue", "parallel", "none")
         gh = FakeGh(
             {"feat/a": [PR7], "feat/b": [PR8]},
             {7: [make_pr(merge="BEHIND")], 8: [make_pr(merge="BEHIND", head=HEAD_B)]},
@@ -732,7 +732,7 @@ class BehindStuckStalledTests(PrTestCase):
         # R4-F3: holds suppress READY, REMIND and STALLED only.
         with locked(self.dir) as state:
             yield_slot(state, "a", "test", self.clock.now())
-            set_option(state, "queue", "parallel")
+            set_option(state, "queue", "parallel", "none")
             hold(self.dir, state, "a", "owner question", self.clock.now())
         self.assertEqual(self.wait(self.gh_a(make_pr(merge="BEHIND"))), f"BEHIND a 7 {HEAD_A}")
 
@@ -741,7 +741,7 @@ class BehindStuckStalledTests(PrTestCase):
         self.add_b()
         with locked(self.dir) as state:
             yield_slot(state, "a", "test", self.clock.now())
-            set_option(state, "queue", "parallel")
+            set_option(state, "queue", "parallel", "none")
             add_unit(state, "a", prereqs=None, branch=None, worktree=None, specs=None, after=["b"])
         gh = FakeGh({"feat/a": [PR7], "feat/b": [NO_PR]}, {7: [make_pr(checks=FAILING)]})
         self.assertEqual(self.wait(gh, sleeps=400), "STUCK a 7 checks-failed=1")

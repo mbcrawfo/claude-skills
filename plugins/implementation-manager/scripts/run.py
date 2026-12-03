@@ -3,8 +3,16 @@
 
 The run folder is always the first argument after the subcommand:
 
-  init <dir> --repo O/R --base B --method merge|squash|rebase [--wip N] [--queue serial|parallel]
+  init <dir> --repo O/R --base B [--method merge|squash|rebase] [--wip N] [--queue serial|parallel|merge-queue]
+       [--assume-merge-queue none|unknown|merge|squash|rebase]
        [--integration BRANCH --final-merge manager|owner --feature-review yes|no]   (not with rebase)
+                                    asks GitHub whether <base> has a merge queue (--assume-merge-queue gives the
+                                    answer instead: none, unknown for a queue whose merge method cannot be read, or
+                                    its method). Without --queue the push queue mode is merge-queue when there is one,
+                                    else serial. A merge queue needs merge-queue mode; serial and parallel need a
+                                    base without one. --method is needed unless the mode is merge-queue, where the
+                                    merge queue sets the method and --method is ignored. Prints queue <mode> and, in
+                                    merge-queue mode, merge queue on <base>: <method or unknown>
   unit <dir> <name> [--prereq U ...] [--after U ...|none] [--branch B] [--worktree P] [--specs] [--title T]
        [--spec P] [--integration]   --spec: the path of the unit's spec, which its brief names
                                     --integration: the run's one integration unit (needs init --integration): its
@@ -17,8 +25,11 @@ The run folder is always the first argument after the subcommand:
                                     given to the slot holder, frees the slot; a --worktree other than the
                                     stored one (compared normalized) starts a new session: the unit's open
                                     owner items from earlier sessions are dropped (print dropped <id> per item)
-  set <dir> wip <N|none> | set <dir> queue <serial|parallel>
-                                    in parallel mode, print each request still queued: queued <unit> <sha>
+  set <dir> wip <N|none> | set <dir> queue <serial|parallel|merge-queue> [--assume-merge-queue A] [--method M]
+                                    queue detects the base's merge queue as init does; in parallel and
+                                    merge-queue mode, print each request still queued: queued <unit> <sha>.
+                                    Leaving merge-queue mode is refused while a unit is in the merge queue, and,
+                                    when the run's merge method is unknown, needs --method M (only valid then)
   set <dir> manager <id>            the manager's session id (letters, digits, '_' and '-'), for the briefs
   set <dir> final-merge <manager|owner> | set <dir> feature-review <yes|no>
                                     integration mode, until the final gate opens
@@ -52,6 +63,15 @@ The run folder is always the first argument after the subcommand:
                                     the holder unless an --after unit blocks it (it then gives up the slot)
   synced <dir> <unit> <sha>         the integration unit pushed its approved go to the integration branch
   yield <dir> <unit> <reason...>    the slot holder gives the slot up
+  mq-add <dir> <unit> <pr> <sha>    merge-queue mode: add the unit's PR, at head <sha>, to GitHub's merge queue; refused
+                                    for a held, stopped or done unit, one already in the merge queue, a PR that
+                                    targets another branch than <base>, or when GitHub refuses (its message is
+                                    printed); print mq-added <unit> <pr>
+  mq-remove <dir> <unit>            take the unit's PR out of GitHub's merge queue; print mq-removed <unit> <pr>, or
+                                    merged <unit> <pr> when it had merged already (the entry stays; MERGED follows)
+                                    Any command that makes a unit's PR in the merge queue unfit to merge (a hold, a
+                                    stop, a new --after, a go, or the final PR gaining a unit to wait on) prints
+                                    mq-remove <unit> <pr> after its own output; status lists it as mq-remove due
   merged <dir> <unit> <pr> [--more] record a merge and free the slot; print the gates that may open now, one per
                                     line; --more keeps the unit open for its next part
   closed <dir> <unit> <pr>          record a PR closed without merging and free the slot
@@ -78,7 +98,9 @@ The run folder is always the first argument after the subcommand:
   compact-asked <dir>               record the context size now as the point the owner was asked to compact
   clear-bad <dir>                   forget the bad request lines status lists, once they are handled
   check <dir> <unit>                one readiness check of the unit's PR, printed as one line: READY <pr> <sha>
-                                    (two equal clean polls 30 s apart), NOT-READY <pr> head=<sha7><reasons>,
+                                    (two equal clean polls 30 s apart; in merge-queue mode a PR into <base> that is
+                                    behind it is ready: GitHub's merge queue updates it),
+                                    NOT-READY <pr> head=<sha7><reasons>,
                                     NOT-READY - no open PR from <branch>, MERGED <pr>, CLOSED <pr> or ERROR;
                                     in integration mode READY becomes NOT-READY ... blocked: <reason>
                                     (also for a PR on the wrong base) or FINAL-READY
@@ -102,6 +124,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Mapping
+import copy
 import json
 import os
 from pathlib import Path
@@ -112,7 +135,7 @@ import time
 import brief
 import context
 import items
-from prstate import GhError, check_once, run_gh
+from prstate import GhError, check_once, dequeue_pr, enqueue_pr, merge_queue_method, run_gh
 import prune
 import runstate
 from runstate import PUSHES, RunError, load, locked
@@ -204,10 +227,14 @@ def _needs(run_dir: Path, state: dict, holds: list[str] | None = None) -> list[s
             needs.append(line)
             if holds is not None:
                 holds.append(line)
+        due = runstate.dequeue_due(state, name, run_dir)
+        if due:
+            needs.append(f"mq-remove due {name} PR #{record['merge_queue']['pr']}: {due}")
         ready = marks.get("ready_head")
         owner_final = _owner_merges(state, name)
         if (
             ready
+            and record["merge_queue"] is None  # in GitHub's merge queue it is no longer waiting on the manager
             and runstate.mergeable(state, name)  # not held, and every --after unit merged or stopped
             and not runstate.integration_block(state, name, run_dir)
             and not _wrong_base(state, name)
@@ -334,7 +361,11 @@ def _status(run_dir: Path, state: dict, env: Mapping[str, str] = os.environ) -> 
     units = state["units"]
     order = _units_in_order(state)
     wip = "none" if state["wip"] is None else str(state["wip"])
-    lines = [f"Run {run_dir.resolve().name} ({state['repo']}), queue {state['queue_mode']}, WIP {wip}"]
+    mode = state["queue_mode"]
+    if mode == "merge-queue":
+        method = (state["merge_queue"] or {}).get("method") or runstate.UNKNOWN_METHOD
+        mode = f"{mode} (merge queue on {state['base']}: {method})"
+    lines = [f"Run {run_dir.resolve().name} ({state['repo']}), queue {mode}, WIP {wip}"]
     slot = state["slot"]
     lines.append(f"- slot: {slot['unit']} {slot['sha'][:7]} since {_clock(slot['at'])}" if slot else "- slot: free")
     queue = [f"{entry['unit']} {entry['sha'][:7]}" for entry in runstate.queue_order(state)]
@@ -359,6 +390,8 @@ def _status(run_dir: Path, state: dict, env: Mapping[str, str] = os.environ) -> 
             prs = [pr for pr, status in record["prs"].items() if status == "OPEN"]
             label = _label(state, name)
             entry = f"{label} PR #{max(prs, key=int)}" if prs else f"{label} working"
+            if record["merge_queue"] is not None:
+                entry = f"{label} PR #{record['merge_queue']['pr']} in merge queue"
             unmerged = [u for u in record["after"] if not units[u]["done"] and units[u]["gate"] != "stopped"]
             if unmerged:
                 entry += f", merges after {', '.join(_label(state, u) for u in unmerged)}"
@@ -411,6 +444,10 @@ def _hours(value: str) -> float:
     return hours
 
 
+ASSUMED_MERGE_QUEUE = (runstate.NO_QUEUE, runstate.UNKNOWN_METHOD, *runstate.METHODS)
+ASSUME_HELP = "the base's merge queue, in place of asking GitHub: none, unknown (method unreadable) or its method"
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="run.py", description="The implementation manager's run folder and watcher.")
     sub = parser.add_subparsers(dest="command", required=True, metavar="command")
@@ -423,9 +460,10 @@ def _parser() -> argparse.ArgumentParser:
     p = command("init", "create the run folder")
     p.add_argument("--repo", required=True)
     p.add_argument("--base", required=True)
-    p.add_argument("--method", required=True, choices=runstate.METHODS)
+    p.add_argument("--method", choices=runstate.METHODS, help="the merge method; not needed in merge-queue mode")
     p.add_argument("--wip", type=_wip)
-    p.add_argument("--queue", choices=runstate.QUEUE_MODES, default="serial")
+    p.add_argument("--queue", choices=runstate.QUEUE_MODES, help="push queue mode (default: by the base's merge queue)")
+    p.add_argument("--assume-merge-queue", choices=ASSUMED_MERGE_QUEUE, help=ASSUME_HELP)
     p.add_argument("--integration", metavar="BRANCH", help="integration mode: units merge into this branch")
     p.add_argument("--final-merge", choices=runstate.FINAL_MERGES, help="who merges the final PR (integration mode)")
     p.add_argument("--feature-review", choices=("yes", "no"), help="review the whole feature (integration mode)")
@@ -444,6 +482,10 @@ def _parser() -> argparse.ArgumentParser:
     p = command("set", "change the WIP limit, the queue mode, the manager id, or an integration choice")
     p.add_argument("key", choices=("wip", "queue", "manager", "final-merge", "feature-review"))
     p.add_argument("value")
+    p.add_argument("--assume-merge-queue", choices=ASSUMED_MERGE_QUEUE, help=ASSUME_HELP + " (with queue)")
+    p.add_argument(
+        "--method", choices=runstate.METHODS, help="with queue: the merge method, when leaving merge-queue mode"
+    )
 
     p = command("brief", "write a unit's child prompt from the templates and print its path")
     p.add_argument("unit")
@@ -481,6 +523,12 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("unit")
     p.add_argument("reason", nargs="+")
 
+    p = command("mq-add", "add a unit's PR to GitHub's merge queue")
+    p.add_argument("unit")
+    p.add_argument("pr", type=int)
+    p.add_argument("sha", help="the PR's head commit")
+    p = command("mq-remove", "take a unit's PR out of GitHub's merge queue")
+    p.add_argument("unit")
     p = command("merged", "record a merged PR")
     p.add_argument("unit")
     p.add_argument("pr", type=int)
@@ -627,6 +675,73 @@ def _integration_verdict(run_dir: Path, state: dict, unit: str, line: str) -> st
     return f"FINAL-READY {rest}" if _owner_merges(state, unit) else line
 
 
+def _detect_merge_queue(args: argparse.Namespace, repo: str, base: str) -> str:
+    """The base's GitHub merge queue as `runstate.check_mode` takes it: --assume-merge-queue, else asked of GitHub."""
+    if args.assume_merge_queue is not None:
+        return args.assume_merge_queue
+    return merge_queue_method(repo, base, run_gh)
+
+
+def _init(args: argparse.Namespace, now: float) -> str:
+    integration = _integration_choice(args)
+    detected = _detect_merge_queue(args, args.repo, args.base)
+    mode = args.queue or ("serial" if detected == runstate.NO_QUEUE else "merge-queue")
+    runstate.init_run(
+        args.dir,
+        repo=args.repo,
+        base=args.base,
+        method=args.method,
+        wip=args.wip,
+        queue_mode=mode,
+        now=now,
+        integration=integration,
+        merge_queue=detected,
+    )
+    lines = [f"queue {mode}"]
+    if mode == "merge-queue":
+        lines.append(f"merge queue on {args.base}: {detected}")
+        if args.method:
+            lines.append("--method ignored: the merge queue sets the method")
+    return "\n".join(lines)
+
+
+def _mq_entry(state: dict, unit: str) -> dict | None:
+    return runstate.unit_record(state, unit)["merge_queue"]
+
+
+def _mq_add(args: argparse.Namespace, now: float) -> str:
+    """Add the unit's PR to GitHub's merge queue. The refusals are checked on a copy first, so a refused add never
+    reaches GitHub; gh runs outside the lock, and the entry is recorded under it."""
+    state = load(args.dir)
+    runstate.record_enqueued(copy.deepcopy(state), args.unit, args.pr, args.sha, now)
+    marks = state["marks"].get(args.unit, {})
+    if marks.get("pr") == args.pr and marks.get("base") not in (None, state["base"]):
+        raise RunError(
+            f"PR #{args.pr} targets {marks['base']}, not {state['base']}: only a PR into it joins the merge queue"
+        )
+    enqueue_pr(state["repo"], args.pr, args.sha, run_gh)
+    with locked(args.dir) as state:
+        runstate.record_enqueued(state, args.unit, args.pr, args.sha, now)
+    return f"mq-added {args.unit} {args.pr}"
+
+
+def _mq_remove(args: argparse.Namespace) -> str:
+    state = load(args.dir)
+    entry = _mq_entry(state, args.unit)
+    if entry is None:
+        raise RunError(f"unit {args.unit!r} is not in the merge queue")
+    if dequeue_pr(state["repo"], entry["pr"], run_gh) == "merged":
+        return f"merged {args.unit} {entry['pr']}"  # the entry stays: the watcher reports MERGED
+    with locked(args.dir) as state:
+        pr = runstate.record_dequeued(state, args.unit)
+    return f"mq-removed {args.unit} {pr}"
+
+
+def _due(run_dir: Path, state: dict) -> set[str]:
+    """The units whose PR in GitHub's merge queue must leave it now."""
+    return {name for name in state["units"] if runstate.dequeue_due(state, name, run_dir)}
+
+
 def _read_text(path: Path) -> str:
     """The text of a file the owner or a child wrote; a refusal, not a crash, when it cannot be read."""
     try:
@@ -698,17 +813,11 @@ def _run(args: argparse.Namespace) -> str | None:
     now = time.time()
     command = args.command
     if command == "init":
-        runstate.init_run(
-            run_dir,
-            repo=args.repo,
-            base=args.base,
-            method=args.method,
-            wip=args.wip,
-            queue_mode=args.queue,
-            now=now,
-            integration=_integration_choice(args),
-        )
-        return None
+        return _init(args, now)
+    if command == "mq-add":
+        return _mq_add(args, now)
+    if command == "mq-remove":
+        return _mq_remove(args)
     if command == "status":
         _reset_compact_ask(run_dir)
         return _status(run_dir, load(run_dir))
@@ -740,80 +849,105 @@ def _run(args: argparse.Namespace) -> str | None:
             raise RunError(f"unit {args.unit!r} has no branch yet; record it with: unit <dir> {args.unit} --branch B")
         # In the integration mode a PR on the wrong base is never READY.
         base = runstate.pr_base(state, args.unit)
-        line = check_once(state["repo"], record["branch"], gh=run_gh, sleep=time.sleep, base=base)
+        # A merge queue brings a PR into the run's base up to date itself, so BEHIND does not hold it back.
+        merge_queue = state["queue_mode"] == "merge-queue" and (base or state["base"]) == state["base"]
+        line = check_once(
+            state["repo"], record["branch"], gh=run_gh, sleep=time.sleep, base=base, merge_queue=merge_queue
+        )
         return _integration_verdict(run_dir, state, args.unit, line)
+    detected = None
+    if command == "set":
+        if args.key != "queue" and (args.assume_merge_queue is not None or args.method is not None):
+            raise RunError("--assume-merge-queue and --method go with queue")
+        if args.key == "queue":
+            current = load(run_dir)
+            detected = _detect_merge_queue(args, current["repo"], current["base"])
     with locked(run_dir) as state:
-        if command == "unit":
-            if args.after and "none" in args.after and len(args.after) > 1:
-                raise RunError("--after none clears the list; give it alone")
-            after = [] if args.after == ["none"] else args.after
-            generation = state["units"].get(args.name, {}).get("generation")
-            runstate.add_unit(
-                state,
-                args.name,
-                prereqs=args.prereq,
-                after=after,
-                branch=args.branch,
-                worktree=args.worktree,
-                specs=args.specs,
-                title=args.title,
-                integration=args.integration,
-                spec=args.spec,
-            )
-            if generation is not None and state["units"][args.name]["generation"] != generation:
-                # A new child session: the old session's open items no longer apply.
-                return "\n".join(items.drop_old_generation(state, args.name, "new session")) or None
-        elif command == "set":
-            runstate.set_option(state, args.key, args.value)
-            if args.key in ("wip", "queue") and state["queue_mode"] == "parallel":
-                # Parallel mode has no queue turns: each request still queued needs its own go.
-                queued = [f"queued {entry['unit']} {entry['sha']}" for entry in runstate.queue_order(state)]
-                return "\n".join(queued) or None
-        elif command == "open":
-            runstate.open_gate(run_dir, state, args.unit, now)
-        elif command == "open-ready":
-            names = runstate.openable(state)
-            for name in names:
-                runstate.open_gate(run_dir, state, name, now)
-            if runstate.final_due(state):
-                names.append(runstate.open_final(run_dir, state))
-            return "\n".join(names) or None
-        elif command == "stop":
-            runstate.stop_gate(run_dir, state, args.unit, " ".join(args.reason))
-            return "\n".join(items.drop_unit_items(state, args.unit, "unit stopped")) or None
-        elif command == "go":
-            runstate.go(run_dir, state, args.unit, args.sha, now)
-        elif command == "redo":
-            runstate.redo(run_dir, state, args.unit, args.sha, " ".join(args.reasons))
-        elif command == "hold":
-            runstate.hold(run_dir, state, args.unit, " ".join(args.reason), now)
-        elif command == "release":
-            runstate.release(state, args.unit)
-        elif command == "queue":
-            runstate.enqueue(run_dir, state, args.unit, args.sha, now)
-        elif command == "synced":
-            runstate.record_synced(state, args.unit, args.sha)
-        elif command == "yield":
-            runstate.yield_slot(state, args.unit, " ".join(args.reason), now)
-        elif command == "merged":
-            runstate.record_merged(state, args.unit, args.pr, more=args.more)
-            return "\n".join(runstate.openable(state)) or None
-        elif command == "closed":
-            runstate.record_closed(state, args.unit, args.pr)
-        elif command == "compact-asked":
-            tokens = context.current_tokens(os.environ)
-            if tokens is None:
-                raise RunError("context size unknown: no transcript for this session")
-            state["compact_asked"] = tokens
-        elif command == "check-cmd":
-            rs = Path(args.rs).absolute()
-            if not rs.is_file():
-                raise RunError(f"rs not found: {rs}")
-            state["check"] = {"rs": str(rs), "state_dir": str(Path(args.state_dir).absolute())}
-        elif command == "clear-bad":
-            count = len(state["bad_requests"])
-            state["bad_requests"] = []
-            return f"cleared {count} bad request lines"
+        before = _due(run_dir, state)
+        out = _locked_command(args, run_dir, state, now, detected)
+        removes = [
+            f"mq-remove {name} {state['units'][name]['merge_queue']['pr']}"
+            for name in sorted(_due(run_dir, state) - before, key=lambda name: state["units"][name]["order"])
+        ]
+    return "\n".join(filter(None, [out, *removes])) or None
+
+
+def _locked_command(
+    args: argparse.Namespace, run_dir: Path, state: dict, now: float, detected: str | None
+) -> str | None:
+    """Run one command that changes the run state, under the lock; return what it prints, if anything."""
+    command = args.command
+    if command == "unit":
+        if args.after and "none" in args.after and len(args.after) > 1:
+            raise RunError("--after none clears the list; give it alone")
+        after = [] if args.after == ["none"] else args.after
+        generation = state["units"].get(args.name, {}).get("generation")
+        runstate.add_unit(
+            state,
+            args.name,
+            prereqs=args.prereq,
+            after=after,
+            branch=args.branch,
+            worktree=args.worktree,
+            specs=args.specs,
+            title=args.title,
+            integration=args.integration,
+            spec=args.spec,
+        )
+        if generation is not None and state["units"][args.name]["generation"] != generation:
+            # A new child session: the old session's open items no longer apply.
+            return "\n".join(items.drop_old_generation(state, args.name, "new session")) or None
+    elif command == "set":
+        runstate.set_option(state, args.key, args.value, detected, args.method)
+        if args.key in ("wip", "queue") and runstate.pushes_parallel(state):
+            # Parallel and merge-queue modes have no queue turns: each request still queued needs its own go.
+            queued = [f"queued {entry['unit']} {entry['sha']}" for entry in runstate.queue_order(state)]
+            return "\n".join(queued) or None
+    elif command == "open":
+        runstate.open_gate(run_dir, state, args.unit, now)
+    elif command == "open-ready":
+        names = runstate.openable(state)
+        for name in names:
+            runstate.open_gate(run_dir, state, name, now)
+        if runstate.final_due(state):
+            names.append(runstate.open_final(run_dir, state))
+        return "\n".join(names) or None
+    elif command == "stop":
+        runstate.stop_gate(run_dir, state, args.unit, " ".join(args.reason))
+        return "\n".join(items.drop_unit_items(state, args.unit, "unit stopped")) or None
+    elif command == "go":
+        runstate.go(run_dir, state, args.unit, args.sha, now)
+    elif command == "redo":
+        runstate.redo(run_dir, state, args.unit, args.sha, " ".join(args.reasons))
+    elif command == "hold":
+        runstate.hold(run_dir, state, args.unit, " ".join(args.reason), now)
+    elif command == "release":
+        runstate.release(state, args.unit)
+    elif command == "queue":
+        runstate.enqueue(run_dir, state, args.unit, args.sha, now)
+    elif command == "synced":
+        runstate.record_synced(state, args.unit, args.sha)
+    elif command == "yield":
+        runstate.yield_slot(state, args.unit, " ".join(args.reason), now)
+    elif command == "merged":
+        runstate.record_merged(state, args.unit, args.pr, more=args.more)
+        return "\n".join(runstate.openable(state)) or None
+    elif command == "closed":
+        runstate.record_closed(state, args.unit, args.pr)
+    elif command == "compact-asked":
+        tokens = context.current_tokens(os.environ)
+        if tokens is None:
+            raise RunError("context size unknown: no transcript for this session")
+        state["compact_asked"] = tokens
+    elif command == "check-cmd":
+        rs = Path(args.rs).absolute()
+        if not rs.is_file():
+            raise RunError(f"rs not found: {rs}")
+        state["check"] = {"rs": str(rs), "state_dir": str(Path(args.state_dir).absolute())}
+    elif command == "clear-bad":
+        count = len(state["bad_requests"])
+        state["bad_requests"] = []
+        return f"cleared {count} bad request lines"
     return None
 
 

@@ -284,8 +284,8 @@ def _unit_events(
     holder = slot is not None and slot["unit"] == unit
     # A PR into the run's base goes through GitHub's merge queue; an integration-branch unit PR does not.
     mq = state["queue_mode"] == "merge-queue" and summary is not None and summary.base == state["base"]
-    # BEHIND and STUCK are for the slot holder only, or for every open PR when pushes are parallel. BEHIND is never
-    # reported in merge-queue mode: GitHub's merge queue brings the PR up to date itself.
+    # BEHIND and STUCK are for the slot holder only, or for every open PR when pushes are parallel. BEHIND is not
+    # reported for a PR into the base in merge-queue mode: GitHub's merge queue brings it up to date itself.
     responsible = holder or pushes_parallel(state)
     entry = state["units"][unit]["merge_queue"]  # the unit's PR in GitHub's merge queue, if the manager put it there
     pending = any(entry["unit"] == unit for entry in state["pending"])

@@ -186,7 +186,7 @@ def check_mode(queue_mode: str, merge_queue: str, base: str, integration: bool) 
     method is known. `serial` and `parallel` need a base without one: GitHub refuses direct merges into it.
     """
     if queue_mode not in QUEUE_MODES:
-        raise RunError(f"queue must be one of {', '.join(QUEUE_MODES)}, got {queue_mode!r}")
+        raise RunError(f"push queue mode must be one of {', '.join(QUEUE_MODES)}, got {queue_mode!r}")
     if merge_queue not in (NO_QUEUE, UNKNOWN_METHOD, *METHODS):
         raise RunError(f"merge queue must be {NO_QUEUE}, {UNKNOWN_METHOD} or one of {', '.join(METHODS)}")
     if queue_mode != "merge-queue":
@@ -509,15 +509,16 @@ def _check_integration_unit(
             raise RunError(f"unit {waiter!r} waits on {name!r}: no unit may wait on the integration unit")
 
 
-def set_option(state: dict, key: str, value: str, merge_queue: str | None = None) -> None:
+def set_option(state: dict, key: str, value: str, merge_queue: str | None = None, method: str | None = None) -> None:
     """Set `wip` (an int of at least 1, or `none`), `queue` (`serial`, `parallel` or `merge-queue`),
     `manager` (the manager's session id: letters, digits, `_` and `-`), or,
     in the integration mode and before the final gate opens, `final-merge` (`manager` or `owner`) or
     `feature-review` (`yes` or `no`).
 
-    `queue` takes the detection result for the base's GitHub merge queue as `merge_queue` (as for `init_run`);
+    `queue` needs the detection result for the base's GitHub merge queue as `merge_queue` (as for `init_run`);
     the caller detects it. It is checked against the mode and stored; the run's method follows the merge queue's
-    in `merge-queue` mode. Without it the stored detection stands.
+    in `merge-queue` mode. Leaving `merge-queue` mode is refused while a unit's PR is in GitHub's merge queue,
+    and a run whose method is not known (the merge queue's was unreadable) needs `method` then.
     """
     if key == "wip":
         if value == "none":
@@ -528,9 +529,25 @@ def set_option(state: dict, key: str, value: str, merge_queue: str | None = None
         state["wip"] = int(value)
     elif key == "queue":
         if merge_queue is None:
-            stored = state["merge_queue"]
-            merge_queue = NO_QUEUE if stored is None else stored["method"] or UNKNOWN_METHOD
+            raise RunError("the push queue mode needs the base's merge queue detected: pass the detection result")
         check_mode(value, merge_queue, state["base"], _block(state) is not None)
+        leaving = state["queue_mode"] == "merge-queue" and value != "merge-queue"
+        if leaving:
+            queued = [name for name, record in state["units"].items() if record["merge_queue"] is not None]
+            if queued:
+                raise RunError(
+                    f"unit {queued[0]!r} is in the merge queue: take it out (mq-remove) before leaving merge-queue mode"
+                )
+        if method is not None and not (leaving and state["method"] is None):
+            raise RunError("--method applies only when leaving merge-queue mode with no merge method known")
+        if leaving and state["method"] is None:
+            if method is None:
+                raise RunError(
+                    f"the run has no merge method: leaving merge-queue mode needs --method {'|'.join(METHODS)}"
+                )
+            if method not in METHODS:
+                raise RunError(f"method must be one of {', '.join(METHODS)}, got {method!r}")
+            state["method"] = method
         state["queue_mode"] = value
         state["merge_queue"] = _stored_merge_queue(merge_queue)
         if value == "merge-queue":
