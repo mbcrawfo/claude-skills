@@ -28,6 +28,9 @@ query = next((arg for arg in args if arg.startswith("query=")), "")
 
 
 def answer(key):
+    if key == "enqueue" and "state_on_enqueue" in data:  # a command that runs while gh does
+        with open(data["state_file"], "w") as f:
+            f.write(data["state_on_enqueue"])
     value = data[key]
     if isinstance(value, str) and value.startswith("error:"):
         print(value[len("error:"):].strip(), file=sys.stderr)
@@ -1774,6 +1777,22 @@ class MergeQueueCliTest(CliTestCase):
         self.init_mq()
         self.assertEqual(self.state()["method"], "rebase")
 
+    def test_init_cheap_refusals_come_before_gh(self):
+        self.init()
+        self.gh(merge_queue="error: gh was called")
+        base = ("init", str(self.dir), "--repo", "owner/repo", "--base", "main")
+        for extra, text in (
+            (("--method", "merge"), "already exists"),
+            (("--method", "merge", "--wip", "0"), "already exists"),
+        ):
+            result = self.run_cli(*base, *extra)
+            self.assertIn(text, result.stderr)
+            self.assertNotIn("gh was called", result.stderr)
+        self.dir.rename(self.tmp / "other")
+        result = self.run_cli(*base, "--queue", "serial")
+        self.assertIn("--method is required", result.stderr)
+        self.assertNotIn("gh was called", result.stderr)
+
     def test_init_detection_error_is_refused(self):
         self.gh(merge_queue="error: HTTP 502")
         result = self.run_cli("init", str(self.dir), "--repo", "owner/repo", "--base", "main", "--method", "merge")
@@ -1867,6 +1886,7 @@ class MergeQueueCliTest(CliTestCase):
         d = str(self.dir)
         self.gh(enqueue="error: gh was called")
         result = self.run_cli("mq-add", d, "u1", "7", HEAD_A)  # already in the merge queue
+        self.assertEqual(result.returncode, 1)
         self.assertIn("already in the merge queue", result.stderr)
         self.ok("mq-remove", d, "u1")
         state = self.state()
@@ -1882,6 +1902,57 @@ class MergeQueueCliTest(CliTestCase):
         result = self.run_cli("mq-add", d, "u1", "7", HEAD_A)
         self.assertIn("held", result.stderr)
         self.assertNotIn("gh was called", result.stderr)
+
+    def test_mq_add_refuses_a_unit_already_due_out(self):
+        self.enqueued_unit()
+        d = str(self.dir)
+        self.ok("mq-remove", d, "u1")
+        self.ok("go", d, "u1", SHA1)
+        self.gh(enqueue="error: gh was called")
+        result = self.run_cli("mq-add", d, "u1", "7", HEAD_A)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("u1 cannot go in the merge queue: push approved", result.stderr)
+
+    def test_mq_add_refuses_another_pr_than_the_polled_one(self):
+        self.enqueued_unit()
+        d = str(self.dir)
+        self.ok("mq-remove", d, "u1")
+        self.gh(enqueue="error: gh was called")
+        result = self.run_cli("mq-add", d, "u1", "8", HEAD_A)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("PR #8 is not u1's open PR #7", result.stderr)
+
+    def race_state(self, hold):
+        """The run.json text a hold made while gh ran would leave."""
+        state = self.state()
+        state["units"]["u1"]["hold"] = {"reason": hold, "at": 1.0}
+        return json.dumps(state)
+
+    def test_mq_add_takes_the_pr_back_out_when_the_state_changed(self):
+        self.enqueued_unit()
+        d = str(self.dir)
+        self.ok("mq-remove", d, "u1")
+        self.gh(state_on_enqueue=self.race_state("question"), state_file=str(self.dir / "run.json"))
+        result = self.run_cli("mq-add", d, "u1", "7", HEAD_A)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("held", result.stderr)
+        self.assertIn("taken back out of the merge queue", result.stderr)
+        self.assertIsNone(self.state()["units"]["u1"]["merge_queue"])
+
+    def test_mq_add_says_so_when_the_pr_cannot_be_taken_back_out(self):
+        self.enqueued_unit()
+        d = str(self.dir)
+        self.ok("mq-remove", d, "u1")
+        pr = {"data": {"repository": {"pullRequest": make_pr(in_queue=True)}}}
+        self.gh(
+            state_on_enqueue=self.race_state("question"),
+            state_file=str(self.dir / "run.json"),
+            dequeue="error: HTTP 500",
+            graphql=pr,
+        )
+        result = self.run_cli("mq-add", d, "u1", "7", HEAD_A)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("still in GitHub's merge queue: remove it by hand (HTTP 500)", result.stderr)
 
     def test_mq_add_needs_merge_queue_mode(self):
         self.init()

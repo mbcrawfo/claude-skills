@@ -27,7 +27,7 @@ The run folder is always the first argument after the subcommand:
                                     owner items from earlier sessions are dropped (print dropped <id> per item)
   set <dir> wip <N|none> | set <dir> queue <serial|parallel|merge-queue> [--assume-merge-queue A] [--method M]
                                     queue detects the base's merge queue as init does; in parallel and
-                                    merge-queue mode, print each request still queued: queued <unit> <sha>.
+                                    merge-queue mode, print each request still in the push queue: queued <unit> <sha>.
                                     Leaving merge-queue mode is refused while a unit is in the merge queue, and,
                                     when the run's merge method is unknown, needs --method M (only valid then)
   set <dir> manager <id>            the manager's session id (letters, digits, '_' and '-'), for the briefs
@@ -684,6 +684,12 @@ def _detect_merge_queue(args: argparse.Namespace, repo: str, base: str) -> str:
 
 def _init(args: argparse.Namespace, now: float) -> str:
     integration = _integration_choice(args)
+    # The refusals that need no answer from GitHub come first.
+    if (args.dir / runstate.STATE_FILE).exists():
+        raise RunError(f"a run already exists in {args.dir}")
+    if args.queue in ("serial", "parallel") and args.method is None:
+        raise RunError(f"--method is required in {args.queue} mode")
+    runstate._check_wip(args.wip)
     detected = _detect_merge_queue(args, args.repo, args.base)
     mode = args.queue or ("serial" if detected == runstate.NO_QUEUE else "merge-queue")
     runstate.init_run(
@@ -709,19 +715,41 @@ def _mq_entry(state: dict, unit: str) -> dict | None:
     return runstate.unit_record(state, unit)["merge_queue"]
 
 
-def _mq_add(args: argparse.Namespace, now: float) -> str:
-    """Add the unit's PR to GitHub's merge queue. The refusals are checked on a copy first, so a refused add never
-    reaches GitHub; gh runs outside the lock, and the entry is recorded under it."""
-    state = load(args.dir)
-    runstate.record_enqueued(copy.deepcopy(state), args.unit, args.pr, args.sha, now)
+def _mq_admit(args: argparse.Namespace, state: dict, now: float) -> None:
+    """Refuse an add the run's state does not allow, on a copy of `state`: nothing is recorded."""
+    dry = copy.deepcopy(state)
+    runstate.record_enqueued(dry, args.unit, args.pr, args.sha, now)
     marks = state["marks"].get(args.unit, {})
+    if marks.get("pr") not in (None, args.pr):
+        raise RunError(f"PR #{args.pr} is not {args.unit}'s open PR #{marks['pr']}")
     if marks.get("pr") == args.pr and marks.get("base") not in (None, state["base"]):
         raise RunError(
             f"PR #{args.pr} targets {marks['base']}, not {state['base']}: only a PR into it joins the merge queue"
         )
+    due = runstate.dequeue_due(dry, args.unit, args.dir)
+    if due:
+        raise RunError(f"{args.unit} cannot go in the merge queue: {due}")
+
+
+def _mq_add(args: argparse.Namespace, now: float) -> str:
+    """Add the unit's PR to GitHub's merge queue. The refusals are checked first, so a refused add never reaches
+    GitHub; gh runs outside the lock, and the entry is recorded under it. If the state changed meanwhile and the
+    lock-time check refuses, the PR is taken back out of the merge queue."""
+    state = load(args.dir)
+    _mq_admit(args, state, now)
     enqueue_pr(state["repo"], args.pr, args.sha, run_gh)
-    with locked(args.dir) as state:
-        runstate.record_enqueued(state, args.unit, args.pr, args.sha, now)
+    try:
+        with locked(args.dir) as state:
+            _mq_admit(args, state, now)
+            runstate.record_enqueued(state, args.unit, args.pr, args.sha, now)
+    except RunError as refusal:
+        try:
+            dequeue_pr(state["repo"], args.pr, run_gh)
+        except GhError as exc:
+            raise RunError(
+                f"{refusal}; PR #{args.pr} is still in GitHub's merge queue: remove it by hand ({exc})"
+            ) from None
+        raise RunError(f"{refusal}; PR #{args.pr} was taken back out of the merge queue") from None
     return f"mq-added {args.unit} {args.pr}"
 
 
@@ -733,8 +761,9 @@ def _mq_remove(args: argparse.Namespace) -> str:
     if dequeue_pr(state["repo"], entry["pr"], run_gh) == "merged":
         return f"merged {args.unit} {entry['pr']}"  # the entry stays: the watcher reports MERGED
     with locked(args.dir) as state:
-        pr = runstate.record_dequeued(state, args.unit)
-    return f"mq-removed {args.unit} {pr}"
+        if _mq_entry(state, args.unit) is not None:  # else another command recorded it already
+            runstate.record_dequeued(state, args.unit)
+    return f"mq-removed {args.unit} {entry['pr']}"
 
 
 def _due(run_dir: Path, state: dict) -> set[str]:
@@ -900,7 +929,7 @@ def _locked_command(
     elif command == "set":
         runstate.set_option(state, args.key, args.value, detected, args.method)
         if args.key in ("wip", "queue") and runstate.pushes_parallel(state):
-            # Parallel and merge-queue modes have no queue turns: each request still queued needs its own go.
+            # Parallel and merge-queue modes have no queue turns: each request still in the push queue needs its own go.
             queued = [f"queued {entry['unit']} {entry['sha']}" for entry in runstate.queue_order(state)]
             return "\n".join(queued) or None
     elif command == "open":
