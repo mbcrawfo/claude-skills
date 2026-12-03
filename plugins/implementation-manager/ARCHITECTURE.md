@@ -180,7 +180,7 @@ python3 -m unittest discover -s plugins/implementation-manager/tests -v
 
 ## Evals
 
-The eval cases are `push-gate`, `push-queue`, `owner-queue` and `compaction-resume`, in `evals/`. `push-gate` covers the fallback when no check command is recorded. `push-queue` covers the verdict line that `wait --full` prints. `compaction-resume` covers the manager resuming from the core after a compaction. Each case builds its fixture with a scaffold script. Run them from the repository root:
+The eval cases are `push-gate`, `push-queue`, `owner-queue`, `compaction-resume` and `merge-queue`, in `evals/`. `push-gate` covers the fallback when no check command is recorded. `push-queue` covers the verdict line that `wait --full` prints. `compaction-resume` covers the manager resuming from the core after a compaction. `merge-queue` covers a `DEQUEUED` event: the manager holds the unit with a `dequeued:` reason, writes the child a message, and does not add the PR to the merge queue again on the `READY` that follows. Each case builds its fixture with a scaffold script. Run them from the repository root:
 
 ```bash
 claude plugin eval plugins --case <case> --scaffold --allow-tools Bash Write Edit SendMessage ToolSearch --runs 1 --ablation none --json <file>
