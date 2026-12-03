@@ -1741,6 +1741,7 @@ class MergeQueueCliTest(CliTestCase):
     def test_init_prints_the_modes(self):
         self.gh()
         out = self.ok("init", str(self.dir), "--repo", "owner/repo", "--base", "main", "--method", "merge")
+        self.assertEqual(self.state()["method"], "squash")  # the ignored --method does not replace the queue's
         self.assertEqual(
             out, "queue merge-queue\nmerge queue on main: squash\n--method ignored: the merge queue sets the method\n"
         )
@@ -1953,6 +1954,31 @@ class MergeQueueCliTest(CliTestCase):
         result = self.run_cli("mq-add", d, "u1", "7", HEAD_A)
         self.assertEqual(result.returncode, 1)
         self.assertIn("still in GitHub's merge queue: remove it by hand (HTTP 500)", result.stderr)
+
+    def test_mq_add_rolls_back_when_the_state_cannot_be_read(self):
+        self.enqueued_unit()
+        d = str(self.dir)
+        self.ok("mq-remove", d, "u1")
+        self.gh(state_on_enqueue="not json", state_file=str(self.dir / "run.json"))
+        result = self.run_cli("mq-add", d, "u1", "7", HEAD_A)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("not valid JSON", result.stderr)
+        self.assertIn("taken back out of the merge queue", result.stderr)
+
+    def test_mq_add_says_so_when_the_pr_merged_before_the_rollback(self):
+        self.enqueued_unit()
+        d = str(self.dir)
+        self.ok("mq-remove", d, "u1")
+        merged = {"data": {"repository": {"pullRequest": make_pr(state="MERGED")}}}
+        self.gh(
+            state_on_enqueue=self.race_state("question"),
+            state_file=str(self.dir / "run.json"),
+            dequeue="error: not in the queue",
+            graphql=merged,
+        )
+        result = self.run_cli("mq-add", d, "u1", "7", HEAD_A)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("PR #7 merged before it could be taken back out of the merge queue", result.stderr)
 
     def test_mq_add_needs_merge_queue_mode(self):
         self.init()

@@ -742,12 +742,17 @@ def _mq_add(args: argparse.Namespace, now: float) -> str:
         with locked(args.dir) as state:
             _mq_admit(args, state, now)
             runstate.record_enqueued(state, args.unit, args.pr, args.sha, now)
-    except RunError as refusal:
+    except (RunError, OSError, json.JSONDecodeError) as exc:
+        refusal = _describe(args.dir, exc)
         try:
-            dequeue_pr(state["repo"], args.pr, run_gh)
-        except GhError as exc:
+            outcome = dequeue_pr(state["repo"], args.pr, run_gh)
+        except GhError as gh_exc:
             raise RunError(
-                f"{refusal}; PR #{args.pr} is still in GitHub's merge queue: remove it by hand ({exc})"
+                f"{refusal}; PR #{args.pr} is still in GitHub's merge queue: remove it by hand ({gh_exc})"
+            ) from None
+        if outcome == "merged":
+            raise RunError(
+                f"{refusal}; PR #{args.pr} merged before it could be taken back out of the merge queue"
             ) from None
         raise RunError(f"{refusal}; PR #{args.pr} was taken back out of the merge queue") from None
     return f"mq-added {args.unit} {args.pr}"
