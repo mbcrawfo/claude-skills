@@ -10,7 +10,7 @@ import sys
 import tempfile
 import unittest
 
-from fakes import HEAD_A, make_pr
+from fakes import HEAD_A, HEAD_B, make_pr
 import helpers
 
 RUN_PY = helpers.SCRIPTS_DIR / "run.py"
@@ -47,7 +47,7 @@ elif args[:2] == ["api", "graphql"]:
         answer("dequeue")
     elif "mergeQueue" in query:
         answer("merge_queue")
-    elif "pullRequest(number:$p){id}" in query:
+    elif "pullRequest(number:$p){id" in query:
         answer("node")
     else:
         answer("graphql")
@@ -1697,7 +1697,7 @@ def queue_answer(method):
 
 
 NO_QUEUE_ANSWER = {"data": {"repository": {"mergeQueue": None}}}
-NODE_ANSWER = {"data": {"repository": {"pullRequest": {"id": "PR_node"}}}}
+NODE_ANSWER = {"data": {"repository": {"pullRequest": {"id": "PR_node", "baseRefName": "main"}}}}
 
 
 class MergeQueueCliTest(CliTestCase):
@@ -1718,8 +1718,8 @@ class MergeQueueCliTest(CliTestCase):
     def init_mq(self, *extra):
         self.ok("init", str(self.dir), "--repo", "owner/repo", "--base", "main", *extra)
 
-    def enqueued_unit(self, **marks):
-        """A merge-queue run with unit u1 (open, PR 7 at HEAD_A) already added to GitHub's merge queue."""
+    def polled_unit(self, **marks):
+        """A merge-queue run with unit u1 open and PR 7 at HEAD_A polled; `marks` replace the default `base`."""
         self.gh()
         self.init_mq()
         d = str(self.dir)
@@ -1729,7 +1729,11 @@ class MergeQueueCliTest(CliTestCase):
         state["units"]["u1"]["prs"] = {"7": "OPEN"}
         state["marks"]["u1"] = {"pr": 7, "head": HEAD_A, "base": "main", **marks}
         (self.dir / "run.json").write_text(json.dumps(state))
-        self.assertEqual(self.ok("mq-add", d, "u1", "7", HEAD_A), "mq-added u1 7\n")
+
+    def enqueued_unit(self, **marks):
+        """A merge-queue run with unit u1 (open, PR 7 at HEAD_A) already added to GitHub's merge queue."""
+        self.polled_unit(**marks)
+        self.assertEqual(self.ok("mq-add", str(self.dir), "u1", "7", HEAD_A), "mq-added u1 7\n")
 
     def test_init_detects_queue(self):
         self.gh()
@@ -1864,7 +1868,8 @@ class MergeQueueCliTest(CliTestCase):
         self.assertIn("'u1' is in the merge queue", result.stderr)
 
     def test_mq_add_then_status(self):
-        self.enqueued_unit()
+        self.enqueued_unit(ready_head=f"7 {HEAD_A}", ready_at=1.0)  # the marks a real READY leaves
+        self.assertIn("ready_head", self.state()["marks"]["u1"])
         entry = self.state()["units"]["u1"]["merge_queue"]
         self.assertEqual((entry["pr"], entry["head"]), (7, HEAD_A))
         status = self.ok("status", str(self.dir))
@@ -1904,6 +1909,71 @@ class MergeQueueCliTest(CliTestCase):
         self.assertIn("held", result.stderr)
         self.assertNotIn("gh was called", result.stderr)
 
+    def node_base(self, base):
+        return {"data": {"repository": {"pullRequest": {"id": "PR_node", "baseRefName": base}}}}
+
+    def assert_refused_for_base(self, base):
+        """mq-add of u1's PR 7 is refused, naming `base`, and no enqueue mutation reaches GitHub."""
+        self.gh(node=self.node_base(base), enqueue="error: gh was called")
+        result = self.run_cli("mq-add", str(self.dir), "u1", "7", HEAD_A)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"PR #7 targets {base}, not main", result.stderr)
+        self.assertNotIn("gh was called", result.stderr)
+        self.assertIsNone(self.state()["units"]["u1"]["merge_queue"])
+
+    def test_mq_add_refuses_a_pr_into_another_branch_in_a_default_run(self):
+        # A default run's watcher records no `base` mark, so only GitHub says where the PR goes.
+        self.polled_unit()
+        state = self.state()
+        del state["marks"]["u1"]["base"]
+        (self.dir / "run.json").write_text(json.dumps(state))
+        self.assert_refused_for_base("release")
+
+    def test_mq_add_refuses_a_pr_that_was_never_polled_into_another_branch(self):
+        self.polled_unit()
+        state = self.state()
+        del state["marks"]["u1"]
+        (self.dir / "run.json").write_text(json.dumps(state))
+        self.assert_refused_for_base("release")
+
+    def test_mq_add_refuses_when_github_gives_no_base(self):
+        self.polled_unit()
+        self.gh(node={"data": {"repository": {"pullRequest": {"id": "PR_node"}}}}, enqueue="error: gh was called")
+        result = self.run_cli("mq-add", str(self.dir), "u1", "7", HEAD_A)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("targets an unknown branch, not main", result.stderr)
+        self.assertNotIn("gh was called", result.stderr)
+
+    def test_mq_add_allows_a_polled_pr_into_the_base(self):
+        self.polled_unit()
+        self.gh(node=self.node_base("main"))
+        self.assertEqual(self.ok("mq-add", str(self.dir), "u1", "7", HEAD_A), "mq-added u1 7\n")
+
+    def test_mq_add_allows_the_final_pr_of_an_integration_run(self):
+        self.gh()
+        self.init_mq("--integration", "integration/x", "--final-merge", "manager", "--feature-review", "no")
+        d = str(self.dir)
+        self.ok("unit", d, "int", "--integration")
+        self.ok("open", d, "int")
+        state = self.state()
+        state["units"]["int"]["prs"] = {"9": "OPEN"}
+        state["marks"]["int"] = {"pr": 9, "head": HEAD_A, "base": "main"}
+        (self.dir / "run.json").write_text(json.dumps(state))
+        self.gh(node=self.node_base("main"))
+        self.assertEqual(self.ok("mq-add", d, "int", "9", HEAD_A), "mq-added int 9\n")
+
+    def test_mq_add_refuses_a_unit_pr_into_the_integration_branch_in_an_integration_run(self):
+        self.gh()
+        self.init_mq("--integration", "integration/x", "--final-merge", "manager", "--feature-review", "no")
+        d = str(self.dir)
+        self.ok("unit", d, "a", "--branch", "feat/a")
+        self.ok("open", d, "a")
+        self.gh(node=self.node_base("integration/x"), enqueue="error: gh was called")
+        result = self.run_cli("mq-add", d, "a", "8", HEAD_A)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("PR #8 targets integration/x, not main", result.stderr)
+        self.assertNotIn("gh was called", result.stderr)
+
     def test_mq_add_refuses_a_unit_already_due_out(self):
         self.enqueued_unit()
         d = str(self.dir)
@@ -1939,6 +2009,33 @@ class MergeQueueCliTest(CliTestCase):
         self.assertIn("held", result.stderr)
         self.assertIn("taken back out of the merge queue", result.stderr)
         self.assertIsNone(self.state()["units"]["u1"]["merge_queue"])
+
+    def race_marks(self, **marks):
+        """The run.json text a command that changed u1's marks while gh ran would leave."""
+        state = self.state()
+        state["marks"]["u1"].update(marks)
+        return json.dumps(state)
+
+    def assert_taken_back_out(self, state_text, refusal):
+        """mq-add refuses at the lock for `refusal` alone (no hold), and takes the PR back out of the queue."""
+        self.enqueued_unit()
+        d = str(self.dir)
+        self.ok("mq-remove", d, "u1")
+        self.gh(state_on_enqueue=state_text(), state_file=str(self.dir / "run.json"))
+        result = self.run_cli("mq-add", d, "u1", "7", HEAD_A)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(refusal, result.stderr)
+        self.assertIn("taken back out of the merge queue", result.stderr)
+        self.assertIsNone(self.state()["units"]["u1"]["merge_queue"])
+
+    def test_mq_add_takes_the_pr_back_out_when_a_push_was_approved_meanwhile(self):
+        self.assert_taken_back_out(lambda: self.race_marks(go_head="a" * 40), "u1 cannot go in the merge queue: push")
+
+    def test_mq_add_takes_the_pr_back_out_when_the_polled_pr_changed_meanwhile(self):
+        self.assert_taken_back_out(lambda: self.race_marks(pr=8), "PR #7 is not u1's open PR #8")
+
+    def test_mq_add_takes_the_pr_back_out_when_the_polled_base_changed_meanwhile(self):
+        self.assert_taken_back_out(lambda: self.race_marks(base="release"), "targets release, not main")
 
     def test_mq_add_says_so_when_the_pr_cannot_be_taken_back_out(self):
         self.enqueued_unit()
@@ -2017,18 +2114,52 @@ class MergeQueueCliTest(CliTestCase):
         self.assertIsNone(self.state()["units"]["u1"]["merge_queue"])
         self.assertNotIn("mq-remove due", self.ok("status", d))
 
-    def test_mq_remove_of_a_dropped_pr_reports_githubs_reason(self):
-        self.enqueued_unit()
-        removed = ("failed_checks", "2099-01-01T00:00:00Z")
+    def drop_by_github(self, reason="failed_checks", at="2099-01-01T00:00:00Z"):
+        """GitHub has already removed PR 7 from the merge queue for `reason`."""
         self.gh(
             dequeue="error: not in the queue",
-            graphql={"data": {"repository": {"pullRequest": make_pr(removed=removed)}}},
+            graphql={"data": {"repository": {"pullRequest": make_pr(removed=(reason, at))}}},
         )
+
+    def test_mq_remove_of_a_dropped_pr_reports_githubs_reason_for_a_hold(self):
+        self.enqueued_unit()
+        self.ok("hold", str(self.dir), "u1", "question")
+        self.drop_by_github()
         self.assertEqual(self.ok("mq-remove", str(self.dir), "u1"), "mq-removed u1 7 ci-failed\n")
         self.assertIsNone(self.state()["units"]["u1"]["merge_queue"])
 
+    def assert_reason_not_forwarded(self, make_due):
+        """GitHub dropped the PR after something other than a hold made the unit due: `mq-removed` has no reason."""
+        self.enqueued_unit()
+        make_due()
+        self.drop_by_github()
+        self.assertEqual(self.ok("mq-remove", str(self.dir), "u1"), "mq-removed u1 7\n")
+        self.assertIsNone(self.state()["units"]["u1"]["merge_queue"])
+
+    def test_mq_remove_of_a_dropped_pr_gives_no_reason_after_a_go(self):
+        self.assert_reason_not_forwarded(lambda: self.ok("go", str(self.dir), "u1", SHA1))
+
+    def test_mq_remove_of_a_dropped_pr_gives_no_reason_after_the_head_moved(self):
+        self.assert_reason_not_forwarded(lambda: self.set_head(HEAD_B))
+
+    def test_mq_remove_of_a_dropped_pr_gives_no_reason_after_a_stop(self):
+        self.assert_reason_not_forwarded(lambda: self.ok("stop", str(self.dir), "u1", "no longer needed"))
+
+    def test_mq_remove_of_a_dropped_pr_gives_no_reason_after_an_after(self):
+        def make_due():
+            self.ok("unit", str(self.dir), "u0")
+            self.ok("unit", str(self.dir), "u1", "--after", "u0")
+
+        self.assert_reason_not_forwarded(make_due)
+
+    def set_head(self, head):
+        state = self.state()
+        state["marks"]["u1"]["head"] = head
+        (self.dir / "run.json").write_text(json.dumps(state))
+
     def test_mq_remove_ignores_a_removal_from_before_the_enqueue(self):
         self.enqueued_unit()
+        self.ok("hold", str(self.dir), "u1", "question")  # so only the removal's age keeps the reason out
         removed = ("failed_checks", "2020-01-01T00:00:00Z")
         self.gh(
             dequeue="error: not in the queue",

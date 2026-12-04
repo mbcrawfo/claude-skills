@@ -32,7 +32,7 @@ from runstate import (
     stop_gate,
     yield_slot,
 )
-from watcher import next_event, poll_heads, poll_units, take_request, wait
+from watcher import _next_poll_at, next_event, poll_heads, poll_units, take_request, wait
 
 NOW = 1000.0
 SHA1 = "1" * 40
@@ -1395,6 +1395,30 @@ class MergeQueueWatchTest(unittest.TestCase):
             go(self.dir, state, "u1", HEAD_A, self.clock.now())
             state["marks"]["u1"].pop("go_head", None)
         self.assertEqual(self.wait(make_pr(merge="BEHIND", checks=RUNNING)), f"BEHIND u1 7 {HEAD_A}")
+
+
+class NextPollAtTest(unittest.TestCase):
+    def due(self, marks, polled_at=100.0):
+        return _next_poll_at({"marks": marks}, polled_at, 60.0, 30.0)
+
+    def test_no_confirm_waits_the_poll_period(self):
+        self.assertEqual(self.due({"u1": {}}), 160.0)
+
+    def test_wakes_for_a_ready_confirm(self):
+        self.assertEqual(self.due({"u1": {"candidate": {"key": "k", "at": 100.0}}}), 130.0)
+
+    def test_wakes_for_a_dequeued_confirm(self):
+        self.assertEqual(self.due({"u1": {"dequeue_seen": {"key": "k", "at": 100.0}}}), 130.0)
+
+    def test_the_earliest_confirm_wins(self):
+        marks = {
+            "u1": {"dequeue_seen": {"key": "k", "at": 100.0}},
+            "u2": {"candidate": {"key": "k", "at": 110.0}},
+        }
+        self.assertEqual(self.due(marks), 130.0)
+
+    def test_a_confirm_time_already_past_is_ignored(self):
+        self.assertEqual(self.due({"u1": {"dequeue_seen": {"key": "k", "at": 50.0}}}), 160.0)
 
 
 if __name__ == "__main__":

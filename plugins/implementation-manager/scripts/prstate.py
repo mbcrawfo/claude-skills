@@ -25,7 +25,9 @@ QUERY = """query($o:String!,$n:String!,$p:Int!){repository(owner:$o,name:$n){pul
 QUEUE_QUERY = """query($o:String!,$n:String!,$b:String!){repository(owner:$o,name:$n){
   mergeQueue(branch:$b){id configuration{mergeMethod}}}}"""
 
-NODE_ID_QUERY = "query($o:String!,$n:String!,$p:Int!){repository(owner:$o,name:$n){pullRequest(number:$p){id}}}"
+NODE_ID_QUERY = (
+    "query($o:String!,$n:String!,$p:Int!){repository(owner:$o,name:$n){pullRequest(number:$p){id baseRefName}}}"
+)
 
 ENQUEUE_MUTATION = (
     "mutation($id:ID!,$head:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$id,expectedHeadOid:$head})"
@@ -229,24 +231,36 @@ def merge_queue_method(repo: str, base: str, gh: Callable[[list[str]], str]) -> 
     return "unknown"
 
 
-def pr_node_id(repo: str, pr: int, gh: Callable[[list[str]], str]) -> str:
+def pr_node(repo: str, pr: int, gh: Callable[[list[str]], str]) -> tuple[str, str | None]:
+    """The PR's GraphQL node id and its base branch (None when GitHub does not say)."""
     owner, _, name = repo.rpartition("/")
     out = gh(["api", "graphql", "-f", f"query={NODE_ID_QUERY}", "-f", f"o={owner}", "-f", f"n={name}", "-F", f"p={pr}"])
     try:
-        node_id = json.loads(out)["data"]["repository"]["pullRequest"]["id"]
-    except (ValueError, KeyError, TypeError) as exc:
+        node = json.loads(out)["data"]["repository"]["pullRequest"]
+        node_id = node["id"]
+        base = node.get("baseRefName")
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
         raise GhError(f"unexpected output: {out.strip()[:200]}") from exc
     if not isinstance(node_id, str) or not node_id:
         raise GhError(f"unexpected output: {out.strip()[:200]}")
-    return node_id
+    return node_id, base if isinstance(base, str) and base else None
 
 
-def enqueue_pr(repo: str, pr: int, head: str, gh: Callable[[list[str]], str]) -> None:
+def pr_node_id(repo: str, pr: int, gh: Callable[[list[str]], str]) -> str:
+    return pr_node(repo, pr, gh)[0]
+
+
+def enqueue_pr(repo: str, pr: int, head: str, gh: Callable[[list[str]], str], base: str | None = None) -> None:
     """Adds the PR to GitHub's merge queue if `head` is still its head commit.
 
-    Raises GhError with GitHub's message when it does not queue.
+    With `base`, the PR must target that branch: a PR into another branch (or one whose base GitHub does not
+    say) raises GhError before any mutation is sent. Raises GhError with GitHub's message when it does not queue.
     """
-    node_id = pr_node_id(repo, pr, gh)
+    node_id, actual = pr_node(repo, pr, gh)
+    if base is not None and actual != base:
+        raise GhError(
+            f"PR #{pr} targets {actual or 'an unknown branch'}, not {base}: only a PR into it joins the merge queue"
+        )
     gh(["api", "graphql", "-f", f"query={ENQUEUE_MUTATION}", "-f", f"id={node_id}", "-f", f"head={head}"])
 
 

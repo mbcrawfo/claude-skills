@@ -70,7 +70,8 @@ The run folder is always the first argument after the subcommand:
   mq-remove <dir> <unit>            take the unit's PR out of GitHub's merge queue; print mq-removed <unit> <pr>, or
                                     merged <unit> <pr> when it had merged already (the entry stays; MERGED follows).
                                     When GitHub had dropped the PR already, for a reason that came after the enqueue
-                                    (not merged), the line ends with that reason: mq-removed <unit> <pr> <reason>
+                                    (not merged), and a hold made the unit due, the line ends with that reason:
+                                    mq-removed <unit> <pr> <reason> (never for a go, stop, --after or integration block)
                                     Any command that makes a unit's PR in the merge queue unfit to merge (a hold, a
                                     stop, a new --after, a go, or the final PR gaining a unit to wait on) prints
                                     mq-remove <unit> <pr> after its own output; status lists it as mq-remove due
@@ -735,11 +736,12 @@ def _mq_admit(args: argparse.Namespace, state: dict, now: float) -> None:
 
 def _mq_add(args: argparse.Namespace, now: float) -> str:
     """Add the unit's PR to GitHub's merge queue. The refusals are checked first, so a refused add never reaches
-    GitHub; gh runs outside the lock, and the entry is recorded under it. If the state changed meanwhile and the
-    lock-time check refuses, the PR is taken back out of the merge queue."""
+    GitHub (a PR into another branch than <base> included: its base is read from GitHub before the mutation); gh
+    runs outside the lock, and the entry is recorded under it. If the state changed meanwhile and the lock-time
+    check refuses, the PR is taken back out of the merge queue."""
     state = load(args.dir)
     _mq_admit(args, state, now)
-    enqueue_pr(state["repo"], args.pr, args.sha, run_gh)
+    enqueue_pr(state["repo"], args.pr, args.sha, run_gh, base=state["base"])
     try:
         with locked(args.dir) as state:
             _mq_admit(args, state, now)
@@ -768,9 +770,12 @@ def _mq_remove(args: argparse.Namespace) -> str:
     outcome, reason, reason_at = dequeue_pr_reason(state["repo"], entry["pr"], run_gh)
     if outcome == "merged":
         return f"merged {args.unit} {entry['pr']}"  # the entry stays: the watcher reports MERGED
-    # GitHub had already dropped the PR: its removal reason, if it came after the enqueue, is told to the owner.
+    # GitHub had already dropped the PR: its removal reason, if it came after the enqueue, is told to the owner,
+    # but only for a hold that made the unit due: the child then finds the cause and asks again. For a go (the
+    # child just pushed), a stop, an --after or the integration block, the reason is not for the child.
     late = reason_at is not None and reason_at >= entry["at"] - watcher.SKEW_SECONDS
-    suffix = f" {reason}" if reason and late else ""
+    due = runstate.dequeue_due(state, args.unit, args.dir) or ""
+    suffix = f" {reason}" if reason and late and due.startswith("held:") else ""
     with locked(args.dir) as state:
         if _mq_entry(state, args.unit) is not None:  # else another command recorded it already
             runstate.record_dequeued(state, args.unit)

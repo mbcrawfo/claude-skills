@@ -69,8 +69,9 @@ class FakeGh:
 
     `queues` answers the `mergeQueue` detection query (a dict like `{"configuration": {"mergeMethod": "SQUASH"}}`,
     or None for no queue); `rules` answers `gh api repos/<repo>/rules/branches/<base>` (a list of rules); `mutations`
-    maps "node_id", "enqueue" and "dequeue" to queues of answers (a node id str; mutations answer any non-error
-    item with an empty result). Each queue's last answer repeats; an unscripted node id is "PR_node".
+    maps "node_id", "enqueue" and "dequeue" to queues of answers (a node id str, or a pullRequest dict with "id" and
+    "baseRefName"; mutations answer any non-error item with an empty result). Each queue's last answer
+    repeats; an unscripted node id is "PR_node".
     """
 
     def __init__(self, pr_list, polls=(), branches=None, queues=(), rules=(), mutations=None):
@@ -106,7 +107,7 @@ class FakeGh:
             if isinstance(item, Exception):
                 raise item
             return json.dumps({"data": {"repository": {"mergeQueue": item}}})
-        if "enqueuePullRequest" in query or "dequeuePullRequest" in query or "pullRequest(number:$p){id}" in query:
+        if "enqueuePullRequest" in query or "dequeuePullRequest" in query or "pullRequest(number:$p){id" in query:
             kind = (
                 "enqueue"
                 if "enqueuePullRequest" in query
@@ -121,7 +122,8 @@ class FakeGh:
             if isinstance(item, Exception):
                 raise item
             if kind == "node_id":
-                return json.dumps({"data": {"repository": {"pullRequest": {"id": item}}}})
+                node = item if isinstance(item, dict) else {"id": item, "baseRefName": "b"}
+                return json.dumps({"data": {"repository": {"pullRequest": node}}})
             return json.dumps({"data": {kind: {}}})
         if args[0] == "api" and args[1].startswith("repos/"):
             branch = args[1].split("/branches/", 1)[1]

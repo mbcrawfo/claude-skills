@@ -284,6 +284,23 @@ class MergeQueueTests(unittest.TestCase):
         self.assertIn("id=PR_abc", call)
         self.assertIn(f"head={HEAD_A}", call)
 
+    def test_enqueue_pr_checks_the_base_before_any_mutation(self):
+        into_release = {"id": "PR_abc", "baseRefName": "release"}
+        gh = FakeGh([], mutations={"node_id": [into_release], "enqueue": ["ok"]})
+        with self.assertRaisesRegex(GhError, "PR #7 targets release, not main"):
+            enqueue_pr("o/r", 7, HEAD_A, gh, base="main")
+        self.assertEqual(gh.mutation_calls("enqueuePullRequest"), [])
+        no_base = {"id": "PR_abc"}
+        gh = FakeGh([], mutations={"node_id": [no_base], "enqueue": ["ok"]})
+        with self.assertRaisesRegex(GhError, "targets an unknown branch, not main"):
+            enqueue_pr("o/r", 7, HEAD_A, gh, base="main")
+        self.assertEqual(gh.mutation_calls("enqueuePullRequest"), [])
+
+    def test_enqueue_pr_enqueues_a_pr_into_the_base(self):
+        gh = FakeGh([], mutations={"node_id": [{"id": "PR_abc", "baseRefName": "main"}], "enqueue": ["ok"]})
+        enqueue_pr("o/r", 7, HEAD_A, gh, base="main")
+        self.assertEqual(len(gh.mutation_calls("enqueuePullRequest")), 1)
+
     def test_enqueue_pr_error_raises(self):
         gh = FakeGh([], mutations={"enqueue": [GhError("not mergeable")]})
         with self.assertRaisesRegex(GhError, "not mergeable"):
