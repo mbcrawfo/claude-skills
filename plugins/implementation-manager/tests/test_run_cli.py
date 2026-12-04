@@ -10,7 +10,7 @@ import sys
 import tempfile
 import unittest
 
-from fakes import HEAD_A, make_pr
+from fakes import HEAD_A, HEAD_B, make_pr
 import helpers
 
 RUN_PY = helpers.SCRIPTS_DIR / "run.py"
@@ -23,12 +23,38 @@ SHA3 = "3" * 40
 FAKE_GH = """import json, os, sys
 with open(os.environ["FAKE_GH_DATA"]) as f:
     data = json.load(f)
-if sys.argv[1:3] == ["pr", "list"]:
-    print(json.dumps(data["pr_list"]))
-elif sys.argv[1:3] == ["api", "graphql"]:
-    print(json.dumps(data["graphql"]))
+args = sys.argv[1:]
+query = next((arg for arg in args if arg.startswith("query=")), "")
+
+
+def answer(key):
+    if key == "enqueue" and "state_on_enqueue" in data:  # a command that runs while gh does
+        with open(data["state_file"], "w") as f:
+            f.write(data["state_on_enqueue"])
+    value = data[key]
+    if isinstance(value, str) and value.startswith("error:"):
+        print(value[len("error:"):].strip(), file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps(value))
+
+
+if args[:2] == ["pr", "list"]:
+    answer("pr_list")
+elif args[:2] == ["api", "graphql"]:
+    if "enqueuePullRequest" in query:
+        answer("enqueue")
+    elif "dequeuePullRequest" in query:
+        answer("dequeue")
+    elif "mergeQueue" in query:
+        answer("merge_queue")
+    elif "pullRequest(number:$p){id" in query:
+        answer("node")
+    else:
+        answer("graphql")
+elif args[:1] == ["api"] and "/rules/branches/" in args[1]:
+    answer("rules")
 else:
-    print("unexpected: " + " ".join(sys.argv[1:]), file=sys.stderr)
+    print("unexpected: " + " ".join(args), file=sys.stderr)
     sys.exit(1)
 """
 
@@ -70,6 +96,9 @@ class CliTestCase(unittest.TestCase):
         return result.stdout
 
     def init(self, *extra):
+        """Start a run on a base with no merge queue, unless `extra` says otherwise; gh is never called."""
+        if "--assume-merge-queue" not in extra:
+            extra = (*extra, "--assume-merge-queue", "none")
         self.ok("init", str(self.dir), "--repo", "owner/repo", "--base", "main", "--method", "squash", *extra)
 
     def read(self, name):
@@ -120,7 +149,18 @@ class SetupTests(CliTestCase):
 
     def test_init_twice_exit_1(self):
         self.init()
-        result = self.run_cli("init", str(self.dir), "--repo", "o/r", "--base", "main", "--method", "merge")
+        result = self.run_cli(
+            "init",
+            str(self.dir),
+            "--repo",
+            "o/r",
+            "--base",
+            "main",
+            "--method",
+            "merge",
+            "--assume-merge-queue",
+            "none",
+        )
         self.assertEqual(result.returncode, 1)
         self.assertEqual(len(result.stderr.splitlines()), 1)
         self.assertIn("already exists", result.stderr)
@@ -138,7 +178,7 @@ class SetupTests(CliTestCase):
     def test_set_wip_and_queue(self):
         self.init("--wip", "2")
         self.ok("set", str(self.dir), "wip", "none")
-        self.ok("set", str(self.dir), "queue", "parallel")
+        self.ok("set", str(self.dir), "queue", "parallel", "--assume-merge-queue", "none")
         state = self.state()
         self.assertEqual((state["wip"], state["queue_mode"]), (None, "parallel"))
         result = self.run_cli("set", str(self.dir), "wip", "0")
@@ -242,10 +282,13 @@ class PushTests(CliTestCase):
         self.ok("go", str(self.dir), "a", SHA1)
         self.ok("queue", str(self.dir), "b", SHA2)
         self.ok("queue", str(self.dir), "c", SHA1)
-        self.assertEqual(self.ok("set", str(self.dir), "queue", "parallel"), f"queued b {SHA2}\nqueued c {SHA1}\n")
+        self.assertEqual(
+            self.ok("set", str(self.dir), "queue", "parallel", "--assume-merge-queue", "none"),
+            f"queued b {SHA2}\nqueued c {SHA1}\n",
+        )
         self.ok("go", str(self.dir), "b", SHA2)
         self.assertEqual([entry["unit"] for entry in self.state()["queue"]], ["c"])
-        self.assertEqual(self.ok("set", str(self.dir), "queue", "serial"), "")
+        self.assertEqual(self.ok("set", str(self.dir), "queue", "serial", "--assume-merge-queue", "none"), "")
 
     def test_stop_a_slot_holder(self):
         self.ok("go", str(self.dir), "a", SHA1)
@@ -706,7 +749,7 @@ class IntegrationCliTests(CliTestCase):
 
     def test_init_refusals(self):
         d = str(self.dir)
-        base = ("init", d, "--repo", "o/r", "--base", "main", "--method", "squash")
+        base = ("init", d, "--repo", "o/r", "--base", "main", "--method", "squash", "--assume-merge-queue", "none")
         for extra in (
             ("--final-merge", "owner"),
             ("--feature-review", "yes"),
@@ -720,7 +763,7 @@ class IntegrationCliTests(CliTestCase):
 
     def test_init_refuses_the_rebase_method(self):
         d = str(self.dir)
-        args = ("init", d, "--repo", "o/r", "--base", "main", "--method", "rebase")
+        args = ("init", d, "--repo", "o/r", "--base", "main", "--method", "rebase", "--assume-merge-queue", "none")
         stderr = self.refused(
             *args, "--integration", "integration/x", "--final-merge", "owner", "--feature-review", "no"
         )
@@ -773,11 +816,13 @@ class IntegrationCliTests(CliTestCase):
 
     def test_set_final_merge_prints_no_queued_lines_in_parallel_mode(self):
         self.init_integration()
-        self.ok("set", str(self.dir), "queue", "parallel")
+        self.ok("set", str(self.dir), "queue", "parallel", "--assume-merge-queue", "none")
         state = self.state()
         state["queue"] = [{"unit": "a", "sha": SHA1, "at": 1000.0, "front": False}]
         (self.dir / "run.json").write_text(json.dumps(state))
-        self.assertEqual(self.ok("set", str(self.dir), "queue", "parallel"), f"queued a {SHA1}\n")
+        self.assertEqual(
+            self.ok("set", str(self.dir), "queue", "parallel", "--assume-merge-queue", "none"), f"queued a {SHA1}\n"
+        )
         self.assertEqual(self.ok("set", str(self.dir), "final-merge", "owner"), "")
         self.assertEqual(self.ok("set", str(self.dir), "feature-review", "yes"), "")
 
@@ -1644,6 +1689,513 @@ class BriefCliTests(CliTestCase):
         self.assertEqual(self.state()["units"]["a"]["spec"], "docs/specs/widgets.md")
         result = self.run_cli("unit", str(self.dir), "a", "--spec", "a\nb")
         self.assertEqual(result.returncode, 1)
+
+
+def queue_answer(method):
+    """What the merge-queue detection query answers for a queue with that merge method."""
+    return {"data": {"repository": {"mergeQueue": {"id": "MQ1", "configuration": {"mergeMethod": method}}}}}
+
+
+NO_QUEUE_ANSWER = {"data": {"repository": {"mergeQueue": None}}}
+NODE_ANSWER = {"data": {"repository": {"pullRequest": {"id": "PR_node", "baseRefName": "main"}}}}
+
+
+class MergeQueueCliTest(CliTestCase):
+    def gh(self, **data):
+        self.fake_gh(
+            {
+                "pr_list": [],
+                "graphql": None,
+                "merge_queue": queue_answer("SQUASH"),
+                "rules": [],
+                "enqueue": {},
+                "dequeue": {},
+                "node": NODE_ANSWER,
+                **data,
+            }
+        )
+
+    def init_mq(self, *extra):
+        self.ok("init", str(self.dir), "--repo", "owner/repo", "--base", "main", *extra)
+
+    def polled_unit(self, **marks):
+        """A merge-queue run with unit u1 open and PR 7 at HEAD_A polled; `marks` replace the default `base`."""
+        self.gh()
+        self.init_mq()
+        d = str(self.dir)
+        self.ok("unit", d, "u1", "--branch", "feat/u1")
+        self.ok("open", d, "u1")
+        state = self.state()
+        state["units"]["u1"]["prs"] = {"7": "OPEN"}
+        state["marks"]["u1"] = {"pr": 7, "head": HEAD_A, "base": "main", **marks}
+        (self.dir / "run.json").write_text(json.dumps(state))
+
+    def enqueued_unit(self, **marks):
+        """A merge-queue run with unit u1 (open, PR 7 at HEAD_A) already added to GitHub's merge queue."""
+        self.polled_unit(**marks)
+        self.assertEqual(self.ok("mq-add", str(self.dir), "u1", "7", HEAD_A), "mq-added u1 7\n")
+
+    def test_init_detects_queue(self):
+        self.gh()
+        self.init_mq()
+        state = self.state()
+        self.assertEqual((state["queue_mode"], state["method"]), ("merge-queue", "squash"))
+        self.assertEqual(state["merge_queue"], {"method": "squash"})
+
+    def test_init_prints_the_modes(self):
+        self.gh()
+        out = self.ok("init", str(self.dir), "--repo", "owner/repo", "--base", "main", "--method", "merge")
+        self.assertEqual(self.state()["method"], "squash")  # the ignored --method does not replace the queue's
+        self.assertEqual(
+            out, "queue merge-queue\nmerge queue on main: squash\n--method ignored: the merge queue sets the method\n"
+        )
+        self.dir.rename(self.tmp / "other")
+        self.gh(merge_queue=NO_QUEUE_ANSWER)
+        self.assertEqual(
+            self.ok("init", str(self.dir), "--repo", "owner/repo", "--base", "main", "--method", "merge"),
+            "queue serial\n",
+        )
+
+    def test_init_no_queue_is_serial(self):
+        self.gh(merge_queue=NO_QUEUE_ANSWER)
+        self.ok("init", str(self.dir), "--repo", "owner/repo", "--base", "main", "--method", "merge")
+        self.assertEqual(self.state()["queue_mode"], "serial")
+
+    def test_init_refuses_serial_on_queue(self):
+        self.gh()
+        result = self.run_cli(
+            "init", str(self.dir), "--repo", "owner/repo", "--base", "main", "--method", "merge", "--queue", "serial"
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("requires the merge queue", result.stderr)
+        self.assertFalse(self.dir.exists())
+
+    def test_init_needs_method_without_queue(self):
+        self.gh(merge_queue=NO_QUEUE_ANSWER)
+        result = self.run_cli("init", str(self.dir), "--repo", "owner/repo", "--base", "main")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("--method is required", result.stderr)
+
+    def test_init_reads_the_rules_when_the_configuration_is_hidden(self):
+        hidden = {"data": {"repository": {"mergeQueue": {"id": "MQ1", "configuration": None}}}}
+        self.gh(merge_queue=hidden, rules=[{"type": "merge_queue", "parameters": {"merge_method": "REBASE"}}])
+        self.init_mq()
+        self.assertEqual(self.state()["method"], "rebase")
+
+    def test_init_cheap_refusals_come_before_gh(self):
+        self.init()
+        self.gh(merge_queue="error: gh was called")
+        base = ("init", str(self.dir), "--repo", "owner/repo", "--base", "main")
+        for extra, text in (
+            (("--method", "merge"), "already exists"),
+            (("--method", "merge", "--wip", "0"), "already exists"),
+        ):
+            result = self.run_cli(*base, *extra)
+            self.assertIn(text, result.stderr)
+            self.assertNotIn("gh was called", result.stderr)
+        self.dir.rename(self.tmp / "other")
+        result = self.run_cli(*base, "--queue", "serial")
+        self.assertIn("--method is required", result.stderr)
+        self.assertNotIn("gh was called", result.stderr)
+
+    def test_init_detection_error_is_refused(self):
+        self.gh(merge_queue="error: HTTP 502")
+        result = self.run_cli("init", str(self.dir), "--repo", "owner/repo", "--base", "main", "--method", "merge")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("HTTP 502", result.stderr)
+        self.assertFalse(self.dir.exists())
+
+    def test_assume_merge_queue_skips_gh(self):
+        # No fake gh and no real one is reached: --assume-merge-queue answers the detection.
+        self.init_mq("--assume-merge-queue", "none", "--method", "merge")
+        self.assertEqual(self.state()["queue_mode"], "serial")
+        self.dir.rename(self.tmp / "other")
+        self.init_mq("--assume-merge-queue", "unknown")
+        state = self.state()
+        self.assertEqual(
+            (state["queue_mode"], state["method"], state["merge_queue"]), ("merge-queue", None, {"method": None})
+        )
+        self.assertIn("merge queue on main: unknown", self.ok("status", str(self.dir)))
+
+    def test_set_queue_merge_queue_detects(self):
+        self.init("--wip", "1")
+        self.gh()
+        self.ok("set", str(self.dir), "queue", "merge-queue")
+        state = self.state()
+        self.assertEqual(
+            (state["queue_mode"], state["method"], state["merge_queue"]),
+            ("merge-queue", "squash", {"method": "squash"}),
+        )
+
+    def test_set_queue_lists_the_queued_requests_in_merge_queue_mode(self):
+        self.init()
+        d = str(self.dir)
+        self.ok("unit", d, "a")
+        self.ok("unit", d, "b")
+        self.ok("go", d, "a", SHA1)
+        self.ok("queue", d, "b", SHA2)
+        self.gh()
+        self.assertEqual(self.ok("set", d, "queue", "merge-queue"), f"queued b {SHA2}\n")
+
+    def test_set_queue_refuses_on_a_queued_base(self):
+        self.init()
+        self.gh()
+        result = self.run_cli("set", str(self.dir), "queue", "parallel")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("requires the merge queue", result.stderr)
+
+    def test_assume_merge_queue_and_method_go_with_queue(self):
+        self.init()
+        for extra in (("--assume-merge-queue", "none"), ("--method", "merge")):
+            result = self.run_cli("set", str(self.dir), "wip", "2", *extra)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("go with queue", result.stderr)
+
+    def test_leaving_merge_queue_needs_a_method_when_none_is_known(self):
+        self.init_mq("--assume-merge-queue", "unknown")
+        d = str(self.dir)
+        result = self.run_cli("set", d, "queue", "serial", "--assume-merge-queue", "none")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("--method", result.stderr)
+        self.ok("set", d, "queue", "serial", "--assume-merge-queue", "none", "--method", "rebase")
+        state = self.state()
+        self.assertEqual((state["queue_mode"], state["method"], state["merge_queue"]), ("serial", "rebase", None))
+
+    def test_leaving_merge_queue_refused_while_a_unit_is_in_it(self):
+        self.enqueued_unit()
+        result = self.run_cli("set", str(self.dir), "queue", "serial", "--assume-merge-queue", "none")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("'u1' is in the merge queue", result.stderr)
+
+    def test_mq_add_then_status(self):
+        self.enqueued_unit(ready_head=f"7 {HEAD_A}", ready_at=1.0)  # the marks a real READY leaves
+        self.assertIn("ready_head", self.state()["marks"]["u1"])
+        entry = self.state()["units"]["u1"]["merge_queue"]
+        self.assertEqual((entry["pr"], entry["head"]), (7, HEAD_A))
+        status = self.ok("status", str(self.dir))
+        self.assertIn("queue merge-queue (merge queue on main: squash)", status.splitlines()[0])
+        self.assertIn("- open: u1 PR #7 in merge queue", status.splitlines())
+        self.assertNotIn("ready since", status)
+        self.assertNotIn("mq-remove due", status)
+
+    def test_mq_add_error_refused(self):
+        self.enqueued_unit()
+        self.ok("mq-remove", str(self.dir), "u1")
+        self.gh(enqueue="error: Pull request is not mergeable")
+        result = self.run_cli("mq-add", str(self.dir), "u1", "7", HEAD_A)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Pull request is not mergeable", result.stderr)
+        self.assertIsNone(self.state()["units"]["u1"]["merge_queue"])
+
+    def test_mq_add_refusals_never_reach_github(self):
+        self.enqueued_unit()
+        d = str(self.dir)
+        self.gh(enqueue="error: gh was called")
+        result = self.run_cli("mq-add", d, "u1", "7", HEAD_A)  # already in the merge queue
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("already in the merge queue", result.stderr)
+        self.ok("mq-remove", d, "u1")
+        state = self.state()
+        state["marks"]["u1"]["base"] = "integration/x"
+        (self.dir / "run.json").write_text(json.dumps(state))
+        result = self.run_cli("mq-add", d, "u1", "7", HEAD_A)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("targets integration/x, not main", result.stderr)
+        self.ok("hold", d, "u1", "question")
+        state = self.state()
+        state["marks"]["u1"]["base"] = "main"
+        (self.dir / "run.json").write_text(json.dumps(state))
+        result = self.run_cli("mq-add", d, "u1", "7", HEAD_A)
+        self.assertIn("held", result.stderr)
+        self.assertNotIn("gh was called", result.stderr)
+
+    def node_base(self, base):
+        return {"data": {"repository": {"pullRequest": {"id": "PR_node", "baseRefName": base}}}}
+
+    def assert_refused_for_base(self, base):
+        """mq-add of u1's PR 7 is refused, naming `base`, and no enqueue mutation reaches GitHub."""
+        self.gh(node=self.node_base(base), enqueue="error: gh was called")
+        result = self.run_cli("mq-add", str(self.dir), "u1", "7", HEAD_A)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"PR #7 targets {base}, not main", result.stderr)
+        self.assertNotIn("gh was called", result.stderr)
+        self.assertIsNone(self.state()["units"]["u1"]["merge_queue"])
+
+    def test_mq_add_refuses_a_pr_into_another_branch_in_a_default_run(self):
+        # A default run's watcher records no `base` mark, so only GitHub says where the PR goes.
+        self.polled_unit()
+        state = self.state()
+        del state["marks"]["u1"]["base"]
+        (self.dir / "run.json").write_text(json.dumps(state))
+        self.assert_refused_for_base("release")
+
+    def test_mq_add_refuses_a_pr_that_was_never_polled_into_another_branch(self):
+        self.polled_unit()
+        state = self.state()
+        del state["marks"]["u1"]
+        (self.dir / "run.json").write_text(json.dumps(state))
+        self.assert_refused_for_base("release")
+
+    def test_mq_add_refuses_when_github_gives_no_base(self):
+        self.polled_unit()
+        self.gh(node={"data": {"repository": {"pullRequest": {"id": "PR_node"}}}}, enqueue="error: gh was called")
+        result = self.run_cli("mq-add", str(self.dir), "u1", "7", HEAD_A)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("targets an unknown branch, not main", result.stderr)
+        self.assertNotIn("gh was called", result.stderr)
+
+    def test_mq_add_allows_a_polled_pr_into_the_base(self):
+        self.polled_unit()
+        self.gh(node=self.node_base("main"))
+        self.assertEqual(self.ok("mq-add", str(self.dir), "u1", "7", HEAD_A), "mq-added u1 7\n")
+
+    def test_mq_add_allows_the_final_pr_of_an_integration_run(self):
+        self.gh()
+        self.init_mq("--integration", "integration/x", "--final-merge", "manager", "--feature-review", "no")
+        d = str(self.dir)
+        self.ok("unit", d, "int", "--integration")
+        self.ok("open", d, "int")
+        state = self.state()
+        state["units"]["int"]["prs"] = {"9": "OPEN"}
+        state["marks"]["int"] = {"pr": 9, "head": HEAD_A, "base": "main"}
+        (self.dir / "run.json").write_text(json.dumps(state))
+        self.gh(node=self.node_base("main"))
+        self.assertEqual(self.ok("mq-add", d, "int", "9", HEAD_A), "mq-added int 9\n")
+
+    def test_mq_add_refuses_a_unit_pr_into_the_integration_branch_in_an_integration_run(self):
+        self.gh()
+        self.init_mq("--integration", "integration/x", "--final-merge", "manager", "--feature-review", "no")
+        d = str(self.dir)
+        self.ok("unit", d, "a", "--branch", "feat/a")
+        self.ok("open", d, "a")
+        self.gh(node=self.node_base("integration/x"), enqueue="error: gh was called")
+        result = self.run_cli("mq-add", d, "a", "8", HEAD_A)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("PR #8 targets integration/x, not main", result.stderr)
+        self.assertNotIn("gh was called", result.stderr)
+
+    def test_mq_add_refuses_a_unit_already_due_out(self):
+        self.enqueued_unit()
+        d = str(self.dir)
+        self.ok("mq-remove", d, "u1")
+        self.ok("go", d, "u1", SHA1)
+        self.gh(enqueue="error: gh was called")
+        result = self.run_cli("mq-add", d, "u1", "7", HEAD_A)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("u1 cannot go in the merge queue: push approved", result.stderr)
+
+    def test_mq_add_refuses_another_pr_than_the_polled_one(self):
+        self.enqueued_unit()
+        d = str(self.dir)
+        self.ok("mq-remove", d, "u1")
+        self.gh(enqueue="error: gh was called")
+        result = self.run_cli("mq-add", d, "u1", "8", HEAD_A)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("PR #8 is not u1's open PR #7", result.stderr)
+
+    def race_state(self, hold):
+        """The run.json text a hold made while gh ran would leave."""
+        state = self.state()
+        state["units"]["u1"]["hold"] = {"reason": hold, "at": 1.0}
+        return json.dumps(state)
+
+    def test_mq_add_takes_the_pr_back_out_when_the_state_changed(self):
+        self.enqueued_unit()
+        d = str(self.dir)
+        self.ok("mq-remove", d, "u1")
+        self.gh(state_on_enqueue=self.race_state("question"), state_file=str(self.dir / "run.json"))
+        result = self.run_cli("mq-add", d, "u1", "7", HEAD_A)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("held", result.stderr)
+        self.assertIn("taken back out of the merge queue", result.stderr)
+        self.assertIsNone(self.state()["units"]["u1"]["merge_queue"])
+
+    def race_marks(self, **marks):
+        """The run.json text a command that changed u1's marks while gh ran would leave."""
+        state = self.state()
+        state["marks"]["u1"].update(marks)
+        return json.dumps(state)
+
+    def assert_taken_back_out(self, state_text, refusal):
+        """mq-add refuses at the lock for `refusal` alone (no hold), and takes the PR back out of the queue."""
+        self.enqueued_unit()
+        d = str(self.dir)
+        self.ok("mq-remove", d, "u1")
+        self.gh(state_on_enqueue=state_text(), state_file=str(self.dir / "run.json"))
+        result = self.run_cli("mq-add", d, "u1", "7", HEAD_A)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(refusal, result.stderr)
+        self.assertIn("taken back out of the merge queue", result.stderr)
+        self.assertIsNone(self.state()["units"]["u1"]["merge_queue"])
+
+    def test_mq_add_takes_the_pr_back_out_when_a_push_was_approved_meanwhile(self):
+        self.assert_taken_back_out(lambda: self.race_marks(go_head="a" * 40), "u1 cannot go in the merge queue: push")
+
+    def test_mq_add_takes_the_pr_back_out_when_the_polled_pr_changed_meanwhile(self):
+        self.assert_taken_back_out(lambda: self.race_marks(pr=8), "PR #7 is not u1's open PR #8")
+
+    def test_mq_add_takes_the_pr_back_out_when_the_polled_base_changed_meanwhile(self):
+        self.assert_taken_back_out(lambda: self.race_marks(base="release"), "targets release, not main")
+
+    def test_mq_add_says_so_when_the_pr_cannot_be_taken_back_out(self):
+        self.enqueued_unit()
+        d = str(self.dir)
+        self.ok("mq-remove", d, "u1")
+        pr = {"data": {"repository": {"pullRequest": make_pr(in_queue=True)}}}
+        self.gh(
+            state_on_enqueue=self.race_state("question"),
+            state_file=str(self.dir / "run.json"),
+            dequeue="error: HTTP 500",
+            graphql=pr,
+        )
+        result = self.run_cli("mq-add", d, "u1", "7", HEAD_A)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("still in GitHub's merge queue: remove it by hand (HTTP 500)", result.stderr)
+
+    def test_mq_add_rolls_back_when_the_state_cannot_be_read(self):
+        self.enqueued_unit()
+        d = str(self.dir)
+        self.ok("mq-remove", d, "u1")
+        self.gh(state_on_enqueue="not json", state_file=str(self.dir / "run.json"))
+        result = self.run_cli("mq-add", d, "u1", "7", HEAD_A)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("not valid JSON", result.stderr)
+        self.assertIn("taken back out of the merge queue", result.stderr)
+
+    def test_mq_add_says_so_when_the_pr_merged_before_the_rollback(self):
+        self.enqueued_unit()
+        d = str(self.dir)
+        self.ok("mq-remove", d, "u1")
+        merged = {"data": {"repository": {"pullRequest": make_pr(state="MERGED")}}}
+        self.gh(
+            state_on_enqueue=self.race_state("question"),
+            state_file=str(self.dir / "run.json"),
+            dequeue="error: not in the queue",
+            graphql=merged,
+        )
+        result = self.run_cli("mq-add", d, "u1", "7", HEAD_A)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("PR #7 merged before it could be taken back out of the merge queue", result.stderr)
+
+    def test_mq_add_needs_merge_queue_mode(self):
+        self.init()
+        self.ok("unit", str(self.dir), "u1")
+        result = self.run_cli("mq-add", str(self.dir), "u1", "7", HEAD_A)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("only merge-queue mode", result.stderr)
+
+    def test_hold_prints_mq_remove(self):
+        self.enqueued_unit()
+        d = str(self.dir)
+        self.assertEqual(self.ok("hold", d, "u1", "question"), "mq-remove u1 7\n")
+        self.assertIn("  - mq-remove due u1 PR #7: held: question", self.ok("status", d).splitlines())
+
+    def test_stop_prints_its_own_lines_then_mq_remove(self):
+        self.enqueued_unit()
+        self.assertEqual(self.ok("stop", str(self.dir), "u1", "no", "longer", "needed"), "mq-remove u1 7\n")
+
+    def test_go_prints_mq_remove(self):
+        self.enqueued_unit()
+        d = str(self.dir)
+        self.assertEqual(self.ok("go", d, "u1", SHA1), "mq-remove u1 7\n")
+        self.assertIn("mq-remove due u1 PR #7: push approved", self.ok("status", d))
+
+    def test_a_new_after_prints_mq_remove(self):
+        self.enqueued_unit()
+        d = str(self.dir)
+        self.ok("unit", d, "u0")
+        self.assertEqual(self.ok("unit", d, "u1", "--after", "u0"), "mq-remove u1 7\n")
+
+    def test_mq_remove_records(self):
+        self.enqueued_unit()
+        d = str(self.dir)
+        self.ok("hold", d, "u1", "question")
+        self.assertEqual(self.ok("mq-remove", d, "u1"), "mq-removed u1 7\n")
+        self.assertIsNone(self.state()["units"]["u1"]["merge_queue"])
+        self.assertNotIn("mq-remove due", self.ok("status", d))
+
+    def drop_by_github(self, reason="failed_checks", at="2099-01-01T00:00:00Z"):
+        """GitHub has already removed PR 7 from the merge queue for `reason`."""
+        self.gh(
+            dequeue="error: not in the queue",
+            graphql={"data": {"repository": {"pullRequest": make_pr(removed=(reason, at))}}},
+        )
+
+    def test_mq_remove_of_a_dropped_pr_reports_githubs_reason_for_a_hold(self):
+        self.enqueued_unit()
+        self.ok("hold", str(self.dir), "u1", "question")
+        self.drop_by_github()
+        self.assertEqual(self.ok("mq-remove", str(self.dir), "u1"), "mq-removed u1 7 ci-failed\n")
+        self.assertIsNone(self.state()["units"]["u1"]["merge_queue"])
+
+    def assert_reason_not_forwarded(self, make_due):
+        """GitHub dropped the PR after something other than a hold made the unit due: `mq-removed` has no reason."""
+        self.enqueued_unit()
+        make_due()
+        self.drop_by_github()
+        self.assertEqual(self.ok("mq-remove", str(self.dir), "u1"), "mq-removed u1 7\n")
+        self.assertIsNone(self.state()["units"]["u1"]["merge_queue"])
+
+    def test_mq_remove_of_a_dropped_pr_gives_no_reason_after_a_go(self):
+        self.assert_reason_not_forwarded(lambda: self.ok("go", str(self.dir), "u1", SHA1))
+
+    def test_mq_remove_of_a_dropped_pr_gives_no_reason_after_the_head_moved(self):
+        self.assert_reason_not_forwarded(lambda: self.set_head(HEAD_B))
+
+    def test_mq_remove_of_a_dropped_pr_gives_no_reason_after_a_stop(self):
+        self.assert_reason_not_forwarded(lambda: self.ok("stop", str(self.dir), "u1", "no longer needed"))
+
+    def test_mq_remove_of_a_dropped_pr_gives_no_reason_after_an_after(self):
+        def make_due():
+            self.ok("unit", str(self.dir), "u0")
+            self.ok("unit", str(self.dir), "u1", "--after", "u0")
+
+        self.assert_reason_not_forwarded(make_due)
+
+    def set_head(self, head):
+        state = self.state()
+        state["marks"]["u1"]["head"] = head
+        (self.dir / "run.json").write_text(json.dumps(state))
+
+    def test_mq_remove_ignores_a_removal_from_before_the_enqueue(self):
+        self.enqueued_unit()
+        self.ok("hold", str(self.dir), "u1", "question")  # so only the removal's age keeps the reason out
+        removed = ("failed_checks", "2020-01-01T00:00:00Z")
+        self.gh(
+            dequeue="error: not in the queue",
+            graphql={"data": {"repository": {"pullRequest": make_pr(removed=removed)}}},
+        )
+        self.assertEqual(self.ok("mq-remove", str(self.dir), "u1"), "mq-removed u1 7\n")
+
+    def test_mq_remove_of_a_merged_pr_keeps_the_entry(self):
+        self.enqueued_unit()
+        self.gh(
+            dequeue="error: not in the queue",
+            graphql={"data": {"repository": {"pullRequest": make_pr(state="MERGED")}}},
+        )
+        self.assertEqual(self.ok("mq-remove", str(self.dir), "u1"), "merged u1 7\n")
+        self.assertEqual(self.state()["units"]["u1"]["merge_queue"]["pr"], 7)
+
+    def test_mq_remove_error_refused(self):
+        self.enqueued_unit()
+        self.gh(dequeue="error: HTTP 500", graphql={"data": {"repository": {"pullRequest": make_pr(in_queue=True)}}})
+        result = self.run_cli("mq-remove", str(self.dir), "u1")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("HTTP 500", result.stderr)
+        self.assertEqual(self.state()["units"]["u1"]["merge_queue"]["pr"], 7)
+
+    def test_mq_remove_of_a_unit_not_in_the_queue_refused(self):
+        self.enqueued_unit()
+        self.ok("mq-remove", str(self.dir), "u1")
+        result = self.run_cli("mq-remove", str(self.dir), "u1")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("not in the merge queue", result.stderr)
+
+    def test_check_treats_behind_as_ready_for_a_merge_queue_run(self):
+        self.gh(pr_list=[{"number": 7}], graphql={"data": {"repository": {"pullRequest": make_pr(merge="BEHIND")}}})
+        self.init_mq()
+        self.ok("unit", str(self.dir), "u1", "--branch", "feat/u1")
+        self.assertEqual(self.ok("check", str(self.dir), "u1"), f"READY 7 {HEAD_A}\n")
 
 
 if __name__ == "__main__":

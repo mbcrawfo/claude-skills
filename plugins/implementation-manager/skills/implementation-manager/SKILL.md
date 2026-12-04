@@ -29,10 +29,11 @@ Arguments: `$ARGUMENTS`
 |---|---|
 | `status <run>` | The tracker and every line under "needs the manager"; its last line may be `- context: <N>k`. |
 | `wait <run> --full` | Blocks until one event and prints it with its `verdict`, log and `status` lines ("The wake loop"). Always with `run_in_background`. |
-| `go <run> <unit> <sha>` | Allows the push. Serial mode: takes the slot, and refuses while another unit holds it or heads the queue, or the unit merges after a unit not yet merged. |
+| `go <run> <unit> <sha>` | Allows the push. Serial mode: takes the slot, and refuses while another unit holds it or heads the queue, or the unit merges after a unit not yet merged. In merge-queue mode it can print `mq-remove <unit> <pr>`. |
 | `queue <run> <unit> <sha>` | Holds a covered request until the slot frees; the watcher then reports `NEXT`. |
 | `redo <run> <unit> <sha> <reasons>` | Refuses the push with one line of reasons. |
 | `hold <run> <unit> <reason>`, `release <run> <unit>` | Holds the unit's merge (frees the slot, answers waiting requests `redo <sha> held`); lifts the hold. |
+| `mq-add <run> <unit> <pr> <sha>`, `mq-remove <run> <unit>` | Merge-queue mode (`status` shows `queue merge-queue`): adds a PR to GitHub's merge queue, in place of `gh pr merge`; takes it out. Any command that prints `mq-remove <unit> <pr>`, or `status` listing `mq-remove due`, means run `mq-remove` now. |
 | `check <run> <unit>` | One readiness check of the unit's PR now. |
 | `merged <run> <unit> <pr> [--more]` | Records a merge (`--more`: a part k of N with k < N) and frees the slot. |
 | `item add`, `item current`, `item done`, `item list` | The owner queue (references/owner-queue.md). |
@@ -83,6 +84,8 @@ An owner decision that is not an item answer (a WIP change, a scope ruling, a "d
 | "I'll hold this PR until the owner answers" | `run.py hold`, never memory. Only `hold` stops the watcher reporting it `READY`. |
 | "I forwarded the answer, so the hold can go" | `release`, then `run.py hold <run> <unit> answer sent: <topic>`. The old head stays unmergeable until the child asks again. |
 | "Auto-fix woke the child; it can push the fix" | It asks first, every time. |
+| "The PR is in the merge queue; the hold can wait" (after a `hold`, `stop`, `--after` or `go`) | A printed `mq-remove <unit> <pr>`, or `status` listing `mq-remove due`: run `run.py mq-remove <run> <unit>` now, on any wake. The merge queue merges whatever the hold says. |
+| "Merge it with `gh pr merge`" (merge-queue mode, a PR to `<base>`) | `run.py mq-add <run> <unit> <pr> <sha>` (merge-bar.md). `gh pr merge` can turn on auto-merge instead of queueing. |
 | "The final PR is ready; merge it" | Only when the owner chose `manager`. `FINAL-READY` is never merged: the owner merges it. |
 
 ## Situation → read

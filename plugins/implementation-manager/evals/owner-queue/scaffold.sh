@@ -34,7 +34,7 @@ done
 
 mkdir u1 u2 bodies
 
-python3 "$runpy" init "$ws/run" --repo fixture/shop --base main --method merge
+python3 "$runpy" init "$ws/run" --repo fixture/shop --base main --method merge --assume-merge-queue none
 python3 "$runpy" unit "$ws/run" u1 --branch u1 --worktree "$ws/u1"
 python3 "$runpy" unit "$ws/run" u2 --branch u2 --worktree "$ws/u2"
 python3 "$runpy" open "$ws/run" u1

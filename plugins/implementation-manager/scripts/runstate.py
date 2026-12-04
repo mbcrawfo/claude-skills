@@ -24,6 +24,8 @@ _RETRY_SHARING = os.name == "nt"
 SHARING_TRIES = 40
 SHARING_DELAY = 0.05
 LOCK_FILE = "run.lock"
+# A hold whose reason starts with one of these waits on the child, so it can still be reported STALLED.
+CHILD_HOLD_PREFIXES = ("answer sent:", "dequeued:")
 REQUESTS = "requests.log"
 PUSHES = "pushes.log"
 GATES = "gates.log"
@@ -44,7 +46,10 @@ SHA_RE = r"[0-9a-f]{40}"
 MANAGER_RE = r"[A-Za-z0-9_-]+"
 
 METHODS = ("merge", "squash", "rebase")
-QUEUE_MODES = ("serial", "parallel")
+QUEUE_MODES = ("serial", "parallel", "merge-queue")
+# Detection results for the base's GitHub merge queue, besides one of METHODS.
+NO_QUEUE = "none"
+UNKNOWN_METHOD = "unknown"
 FINAL_MERGES = ("manager", "owner")
 
 
@@ -100,22 +105,29 @@ def init_run(
     *,
     repo: str,
     base: str,
-    method: str,
+    method: str | None,
     wip: int | None,
     queue_mode: str,
     now: float,
     integration: dict | None = None,
+    merge_queue: str = NO_QUEUE,
 ) -> dict:
     """Create the run folder with an empty state and logs. `now` is accepted for call symmetry and unused.
 
     `integration` ({"branch", "final_merge", "feature_review"}) turns on integration mode; it is stored with the
     final gate closed, and refused with the `rebase` method. A fresh run without it has no `integration` key and
     the same shape as before; `load` backfills the defaults of fields added since, which `locked` writes back.
+    `merge_queue` is the detection result for the base's GitHub merge queue: `none`, `unknown` (a queue whose
+    merge method could not be read) or its method. It is stored as None, or {"method": m} with m None when
+    unknown. In `merge-queue` mode the run's `method` is the merge queue's and a given `method` is ignored.
     """
-    if method not in METHODS:
+    check_mode(queue_mode, merge_queue, base, integration is not None)
+    if queue_mode == "merge-queue":
+        method = None if merge_queue == UNKNOWN_METHOD else merge_queue
+    elif method is None:
+        raise RunError(f"--method is required: {base} has no merge queue")
+    elif method not in METHODS:
         raise RunError(f"method must be one of {', '.join(METHODS)}, got {method!r}")
-    if queue_mode not in QUEUE_MODES:
-        raise RunError(f"queue must be one of {', '.join(QUEUE_MODES)}, got {queue_mode!r}")
     _check_wip(wip)
     if integration is not None:
         missing = [key for key in ("branch", "final_merge", "feature_review") if key not in integration]
@@ -154,6 +166,7 @@ def init_run(
         "compact_asked": None,
         "check": None,
         "manager": None,
+        "merge_queue": _stored_merge_queue(merge_queue),
     }
     if integration is not None:
         state["integration"] = {
@@ -166,6 +179,45 @@ def init_run(
         (run_dir / name).touch()
     _write_state(run_dir, state)
     return state
+
+
+def check_mode(queue_mode: str, merge_queue: str, base: str, integration: bool) -> None:
+    """Refuse a push-queue mode the base's GitHub merge queue (`merge_queue`: as for `init_run`) cannot work with.
+
+    `merge-queue` mode needs a merge queue, and with an integration branch one that does not rebase and whose
+    method is known. `serial` and `parallel` need a base without one: GitHub refuses direct merges into it.
+    """
+    if queue_mode not in QUEUE_MODES:
+        raise RunError(f"push queue mode must be one of {', '.join(QUEUE_MODES)}, got {queue_mode!r}")
+    if merge_queue not in (NO_QUEUE, UNKNOWN_METHOD, *METHODS):
+        raise RunError(f"merge queue must be {NO_QUEUE}, {UNKNOWN_METHOD} or one of {', '.join(METHODS)}")
+    if queue_mode != "merge-queue":
+        if merge_queue != NO_QUEUE:
+            raise RunError(f"{base} requires the merge queue: GitHub cannot merge into it directly; use merge-queue")
+        return
+    if merge_queue == NO_QUEUE:
+        raise RunError(f"{base} has no merge queue; use serial or parallel")
+    if integration and merge_queue == "rebase":
+        raise RunError(
+            "the merge queue rebases: integration mode cannot use the rebase method: the final PR carries"
+            " base-merge commits that a rebase merge flattens or refuses; use merge or squash"
+        )
+    if integration and merge_queue == UNKNOWN_METHOD:
+        raise RunError(
+            "the merge queue's merge method is unknown (no admin rights to read it): ask the owner,"
+            " then pass --assume-merge-queue <method>"
+        )
+
+
+def _stored_merge_queue(merge_queue: str) -> dict | None:
+    if merge_queue == NO_QUEUE:
+        return None
+    return {"method": None if merge_queue == UNKNOWN_METHOD else merge_queue}
+
+
+def pushes_parallel(state: dict) -> bool:
+    """True when every covered push gets `go` at once (`parallel` and `merge-queue` modes: no push slot)."""
+    return state["queue_mode"] != "serial"
 
 
 STATE_KEYS = (
@@ -205,6 +257,7 @@ def load(run_dir: Path) -> dict:
     state.setdefault("compact_asked", None)
     state.setdefault("check", None)
     state.setdefault("manager", None)
+    state.setdefault("merge_queue", None)
     for unit in state["units"].values():  # fields added since a run began
         unit.setdefault("integration", False)
         unit.setdefault("after", [])
@@ -212,6 +265,7 @@ def load(run_dir: Path) -> dict:
         unit.setdefault("title", None)
         unit.setdefault("generation", 1)
         unit.setdefault("spec", None)
+        unit.setdefault("merge_queue", None)
     return state
 
 
@@ -400,6 +454,7 @@ def add_unit(
             "prs": {},
             "generation": 1,
             "spec": None,
+            "merge_queue": None,
         }
         if _block(state):
             unit["integration"] = False
@@ -456,10 +511,17 @@ def _check_integration_unit(
             raise RunError(f"unit {waiter!r} waits on {name!r}: no unit may wait on the integration unit")
 
 
-def set_option(state: dict, key: str, value: str) -> None:
-    """Set `wip` (an int of at least 1, or `none`), `queue` (`serial` or `parallel`), `manager` (the manager's
-    session id: letters, digits, `_` and `-`), or, in the integration mode and before the final gate opens,
-    `final-merge` (`manager` or `owner`) or `feature-review` (`yes` or `no`)."""
+def set_option(state: dict, key: str, value: str, merge_queue: str | None = None, method: str | None = None) -> None:
+    """Set `wip` (an int of at least 1, or `none`), `queue` (`serial`, `parallel` or `merge-queue`),
+    `manager` (the manager's session id: letters, digits, `_` and `-`), or,
+    in the integration mode and before the final gate opens, `final-merge` (`manager` or `owner`) or
+    `feature-review` (`yes` or `no`).
+
+    `queue` needs the detection result for the base's GitHub merge queue as `merge_queue` (as for `init_run`);
+    the caller detects it. It is checked against the mode and stored; the run's method follows the merge queue's
+    in `merge-queue` mode. Leaving `merge-queue` mode is refused while a unit's PR is in GitHub's merge queue,
+    and a run whose method is not known (the merge queue's was unreadable) needs `method` then.
+    """
     if key == "wip":
         if value == "none":
             state["wip"] = None
@@ -468,9 +530,30 @@ def set_option(state: dict, key: str, value: str) -> None:
             raise RunError(f"wip must be a whole number of at least 1 or none, got {value!r}")
         state["wip"] = int(value)
     elif key == "queue":
-        if value not in QUEUE_MODES:
-            raise RunError(f"queue must be one of {', '.join(QUEUE_MODES)}, got {value!r}")
+        if merge_queue is None:
+            raise RunError("the push queue mode needs the base's merge queue detected: pass the detection result")
+        check_mode(value, merge_queue, state["base"], _block(state) is not None)
+        leaving = state["queue_mode"] == "merge-queue" and value != "merge-queue"
+        if leaving:
+            queued = [name for name, record in state["units"].items() if record["merge_queue"] is not None]
+            if queued:
+                raise RunError(
+                    f"unit {queued[0]!r} is in the merge queue: take it out (mq-remove) before leaving merge-queue mode"
+                )
+        if method is not None and not (leaving and state["method"] is None):
+            raise RunError("--method applies only when leaving merge-queue mode with no merge method known")
+        if leaving and state["method"] is None:
+            if method is None:
+                raise RunError(
+                    f"the run has no merge method: leaving merge-queue mode needs --method {'|'.join(METHODS)}"
+                )
+            if method not in METHODS:
+                raise RunError(f"method must be one of {', '.join(METHODS)}, got {method!r}")
+            state["method"] = method
         state["queue_mode"] = value
+        state["merge_queue"] = _stored_merge_queue(merge_queue)
+        if value == "merge-queue":
+            state["method"] = None if merge_queue == UNKNOWN_METHOD else merge_queue
     elif key == "manager":
         if not re.fullmatch(MANAGER_RE, value):
             raise RunError(f"manager must be a session id of letters, digits, '_' and '-', got {value!r}")
@@ -772,8 +855,8 @@ def enqueue(run_dir: Path, state: dict, unit: str, sha: str, now: float) -> None
     _refuse_stopped(record, unit)
     _refuse_held(record, unit)
     _check_sha(sha)
-    if state["queue_mode"] == "parallel":
-        raise RunError("queue is not used in parallel mode; answer with go")
+    if pushes_parallel(state):
+        raise RunError(f"queue is not used in {state['queue_mode']} mode; answer with go")
     if _holds_slot(state, unit):
         if mergeable(state, unit):
             raise RunError(f"unit {unit!r} already holds the push slot")
@@ -823,9 +906,9 @@ def hold(run_dir: Path, state: dict, unit: str, reason: str, now: float) -> None
     """Hold a unit's merge, with a one-line reason, until `release`, `merged`, `closed` or `stop`.
 
     A held unit is not mergeable: it is not reported READY or REMIND, not STALLED unless the reason starts with
-    `answer sent:` (that hold waits on the child), and never heads the queue, and `go` and `queue` refuse it. Its
-    pending and queued requests are answered `redo held`, and it gives up the slot. A `go` it has not pushed yet
-    stays outstanding, as for `yield`.
+    `answer sent:` or `dequeued:` (those holds wait on the child), and never heads the
+    queue, and `go` and `queue` refuse it. Its pending and queued requests are answered `redo held`, and it gives
+    up the slot. A `go` it has not pushed yet stays outstanding, as for `yield`.
     """
     record = unit_record(state, unit)
     if "\n" in reason or "\r" in reason or not reason.strip():
@@ -866,6 +949,7 @@ def record_merged(state: dict, unit: str, pr: int, *, more: bool) -> None:
     _forget_freed(state, unit)
     record["prs"][str(pr)] = "MERGED"
     record["hold"] = None
+    record["merge_queue"] = None
     if _holds_slot(state, unit):
         state["slot"] = None
     if _is_integration(record):
@@ -879,10 +963,73 @@ def record_closed(state: dict, unit: str, pr: int) -> None:
     _forget_freed(state, unit)
     record["prs"][str(pr)] = "CLOSED"
     record["hold"] = None
+    record["merge_queue"] = None
     if _holds_slot(state, unit):
         state["slot"] = None
     if _is_integration(record):
         _spend_sync(state, unit)
+
+
+def record_enqueued(state: dict, unit: str, pr: int, head: str, now: float) -> None:
+    """Note that the manager put the unit's PR `pr`, at `head`, into GitHub's merge queue (merge-queue mode).
+
+    It refuses a unit that is done, stopped or held, or already in the merge queue.
+    """
+    record = unit_record(state, unit)
+    if state["queue_mode"] != "merge-queue":
+        raise RunError("only merge-queue mode uses GitHub's merge queue")
+    _check_sha(head)
+    if record["done"]:
+        raise RunError(f"unit {unit!r} is done")
+    _refuse_stopped(record, unit)
+    _refuse_held(record, unit)
+    if record["merge_queue"] is not None:
+        raise RunError(f"unit {unit!r} is already in the merge queue as PR #{record['merge_queue']['pr']}")
+    record["merge_queue"] = {"pr": pr, "head": head, "at": now}
+
+
+def record_dequeued(state: dict, unit: str) -> int:
+    """Note that the unit's PR left GitHub's merge queue by the manager's action; return its PR number."""
+    record = unit_record(state, unit)
+    entry = record["merge_queue"]
+    if entry is None:
+        raise RunError(f"unit {unit!r} is not in the merge queue")
+    record["merge_queue"] = None
+    # A READY or REMIND reported before the enqueue is forgotten, so the same head is reported READY again.
+    for key in ("ready_head", "ready_at", "remind_head"):
+        state["marks"].get(unit, {}).pop(key, None)
+    return entry["pr"]
+
+
+def dequeue_due(state: dict, unit: str, run_dir: Path | None = None) -> str | None:
+    """Why the unit's PR must leave GitHub's merge queue, or None (also when the unit is not in it).
+
+    Reasons, in order: the unit is stopped or held, it merges after a unit not yet merged, a push was approved
+    (`go`), the unit's head moved since the enqueue, or the integration branch blocks it (`run_dir` as for
+    `integration_block`).
+
+    A head that moved means the child pushed after a `go` (the watcher then drops `go_head`, or `go_sha` for the
+    integration unit), so the entry is stale: it still names the old head and must be removed before the new head
+    can be reported READY or enqueued.
+    """
+    record = unit_record(state, unit)
+    if record["merge_queue"] is None:
+        return None
+    if record["gate"] == "stopped":
+        return "stopped"
+    if record["hold"] is not None:
+        return f"held: {record['hold']['reason']}"
+    units = state["units"]
+    waiting = [u for u in record["after"] if not units[u]["done"] and units[u]["gate"] != "stopped"]
+    if waiting:
+        return f"merges after {', '.join(waiting)}"
+    marks = state["marks"].get(unit, {})
+    if "go_head" in marks or "go_sha" in marks:
+        return "push approved"
+    head = marks.get("head")
+    if head is not None and head != record["merge_queue"]["head"]:
+        return "head moved"
+    return integration_block(state, unit, run_dir)
 
 
 def unread_lines(run_dir: Path, state: dict) -> list[str]:
@@ -958,4 +1105,4 @@ def reportable(state: dict, unit: str) -> bool:
     for the integration branch, and the run is in parallel mode or the slot is free or its own."""
     if unit_record(state, unit)["gate"] == "stopped" or not mergeable(state, unit) or integration_block(state, unit):
         return False
-    return state["queue_mode"] == "parallel" or state["slot"] is None or state["slot"]["unit"] == unit
+    return pushes_parallel(state) or state["slot"] is None or state["slot"]["unit"] == unit

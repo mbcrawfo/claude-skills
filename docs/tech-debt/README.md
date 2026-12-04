@@ -2,7 +2,7 @@
 
 This folder records known problems that are not fixed, and intentional choices that are known to be sub-optimal. Each active item has its own file, and the ID column links to it. When a PR fixes an item, that PR removes the row and deletes the file.
 
-Next id: `TD-0018`
+Next id: `TD-0020`
 
 ## Active items
 
@@ -21,6 +21,8 @@ Next id: `TD-0018`
 | [TD-0015](TD-0015-implementation-manager-eval-gaps.md) | Open | 2026-11-09 | Low | implementation-manager evals: `check-ran` fired in 4 of 7 push-gate runs, runs with a background `wait` hang, hold judge split, unscored verdict check, resume grader passes baseline 2 of 3
 | [TD-0016](TD-0016-branch-review-measuring-tools-known-limits.md) | Open | 2026-11-09 | Low | branch-review's usage report and small replay have known limits: a replay baseline that overstates savings, a major-miss gate stricter than run variance, Phase 1 shipped on real-use judgment with a possible loss of test-breaking depth, a headless run that differs from a subagent, a judge with Bash that shares `.git`, placeholder Haiku and Fable prices, double-counted runs, a one-line recovery, and a reviewer 1 byte under its cap |
 | [TD-0017](TD-0017-windows-symlink-tests-and-temp-paths.md) | Open | 2026-11-19 | Low | On Windows without admin rights or Developer Mode the symlink tests skip, and the skills' `mktemp -d` temp paths are unverified with Claude Code's Write tool |
+| [TD-0018](TD-0018-implementation-manager-pre-merge-queue-runs.md) | Open | 2026-12-03 | Low | implementation-manager runs begun before 0.11.0 on a base with a merge queue keep their mode, and their merges become decision items |
+| [TD-0019](TD-0019-implementation-manager-merge-queue-known-gaps.md) | Open | 2026-12-03 | Low | A failed `mq-add` rollback leaves a PR in GitHub's merge queue unrecorded; a push's effect on a queued PR is unconfirmed |
 
 ## Columns
 
